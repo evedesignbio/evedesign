@@ -108,6 +108,7 @@ Note that most methods listed as `Scorer` also support the `MutationScorer` and 
 | promb/OASis humanness       | `evedesign.models.oasis_humanness.OASisHumanness`                | `Scorer`                             |
 | One-hot encoding embedder   | `evedesign.models.embedders.OneHotEmbedder`                      | `Transformer`                        |
 | BLOSUM embedder             | `evedesign.models.embedders.BLOSUMEmbedder`                      | `Transformer`                        |
+| Sequence profile (PSSM)     | `evedesign.restraints.pssm.PSSMRestraint`                        | `Scorer`                             |
 | Sequence distance restraint | `evedesign.restraints.seq_dist.LinearSeqDistRestraint`           | `Scorer`                             |
 | Exposed sequence motifs     | `evedesign.restraints.motif.ExposedMotifRestraint`               | `Scorer`                             |
 | Isoelectric point restraint | `evedesign.restraints.physicochemical.IsoelectricPointRestraint` | `Scorer`                             |

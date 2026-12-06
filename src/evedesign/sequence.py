@@ -76,6 +76,69 @@ def _num_cluster_members(matrix, identity_threshold, exclude_value):
     return num_neighbors
 
 
+def sequence_weights(
+    match_seqs: abc.Sequence[str],
+    type: BioPolymer = "protein",  # noqa
+    theta: float = 0.8,
+    method: Literal["theta_nogaps", "theta_withgaps"] = "theta_nogaps",
+    cpu: int | None = None,
+) -> list[float]:
+    """
+    Compute per-sequence weights for a set of aligned match-state sequences
+
+    Weights are the inverse of the number of sequences within theta sequence identity
+    of each sequence (including itself), i.e. the standard reweighting scheme used to
+    correct for phylogenetic redundancy in a sequence alignment.
+
+    Parameters
+    ----------
+    match_seqs
+        Aligned sequences of equal length, containing only match states
+        (i.e. insertions already removed, gaps coded by GAP)
+    type
+        Type of biopolymer sequence (determines the alphabet used for mapping)
+    theta
+        Sequence identity threshold for clustering
+    method
+        theta_nogaps excludes gaps from identity calculation,
+        theta_withgaps includes them
+    cpu
+        Number of numba threads (None uses all)
+
+    Returns
+    -------
+    One weight per input sequence, in input order
+    """
+    if len(match_seqs) == 0:
+        raise ValueError("Must provide at least one sequence")
+
+    lengths = {len(seq) for seq in match_seqs}
+    if len(lengths) > 1:
+        raise ValueError(
+            f"All sequences must have the same length, but got lengths {sorted(lengths)}"
+        )
+
+    alphabet = ALPHABETS_OR_GAP_SORTED.get(
+        type, ALPHABETS_OR_GAP_SORTED["protein"]
+    )
+    mapping = index_map(list(alphabet), default_option=GAP)
+    matrix = map_array(str_to_np_char_view(match_seqs), mapping)
+
+    exclude_value = mapping[GAP] if method == "theta_nogaps" else -1
+
+    threads_before = None
+    if cpu is not None:
+        threads_before = get_num_threads()
+        set_num_threads(cpu)
+    try:
+        num_cluster_members = _num_cluster_members(matrix, theta, exclude_value)
+    finally:
+        if threads_before is not None:
+            set_num_threads(threads_before)
+
+    return [float(w) for w in 1.0 / num_cluster_members]
+
+
 class Sequence:
     """
     Single biopolymer sequence (may include gaps and inserts in lowercase)
@@ -317,25 +380,9 @@ class Sequences:
         """
         match_seqs = [s.seq for s in self.to_a3m().remove_inserts().seqs]
 
-        alphabet = ALPHABETS_OR_GAP_SORTED.get(
-            self.type_, ALPHABETS_OR_GAP_SORTED["protein"]
+        weights = sequence_weights(
+            match_seqs, type=self.type_, theta=theta, method=method, cpu=cpu
         )
-        mapping = index_map(list(alphabet), default_option=GAP)
-        matrix = map_array(str_to_np_char_view(match_seqs), mapping)
-
-        exclude_value = mapping[GAP] if method == "theta_nogaps" else -1
-
-        threads_before = None
-        if cpu is not None:
-            threads_before = get_num_threads()
-            set_num_threads(cpu)
-        try:
-            num_cluster_members = _num_cluster_members(matrix, theta, exclude_value)
-        finally:
-            if threads_before is not None:
-                set_num_threads(threads_before)
-
-        weights = [float(w) for w in 1.0 / num_cluster_members]
 
         sequences = type(self)(
             seqs=self.seqs,
