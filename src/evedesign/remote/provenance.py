@@ -121,8 +121,15 @@ def write_lock(infra, names: list[str], path: str | Path) -> dict[str, Any]:
     return data
 
 
+def _json_default(obj: Any) -> Any:
+    """numpy scalars (e.g. in a model's stats) as JSON numbers; anything else as text."""
+    import numpy as np
+
+    return obj.item() if isinstance(obj, np.generic) else str(obj)
+
+
 def write_run(records: list[dict[str, Any]], path: str | Path) -> None:
-    Path(path).write_text(json.dumps({"kind": "evedesign-remote-run", "models": records}, indent=2, default=str))
+    Path(path).write_text(json.dumps({"kind": "evedesign-remote-run", "models": records}, indent=2, default=_json_default))
 
 
 def compare_build_environment(stored: dict[str, Any], current: dict[str, Any]) -> list[str]:

@@ -104,9 +104,11 @@ DatasetSplitMap = dict[str, DatasetSplit]
 Status = Literal["running", "done", "failed"]
 StatusCallback = Callable[[Status, float | None, str | None], Any]
 RepSequence = np.ndarray[tuple[int], np.dtype["U1"]]
+# float32, checked by EntityInstance (precision beyond float32 is not meaningful for
+# embeddings, and stored/serialized embeddings are float32 too)
 Embedding = np.ndarray[
-    tuple[int, int], np.dtype[float]
+    tuple[int, int], np.dtype[np.float32]
 ] | np.ndarray[
-    tuple[int], np.dtype[float]
+    tuple[int], np.dtype[np.float32]
 ]
 EntityPosList = Mapping[int, Sequence[int]]

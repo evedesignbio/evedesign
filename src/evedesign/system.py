@@ -920,7 +920,7 @@ class EntityInstance:
             See notes above regarding encoding of insertions and deletions.
         embedding
             Transformation of entity instance into per-residue embedding (2D array) or
-            per-entity embedding (1D array) space
+            per-entity embedding (1D array) space, as a float32 numpy array
         models
             Structural models associated with each of the entities in the system.
             Set to None if no structural models are available.
@@ -928,6 +928,17 @@ class EntityInstance:
         self.rep = _rep_to_np_array(rep)
         self.embedding = embedding
         self.models = models
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # embeddings are float32 (types.Embedding), checked on every assignment: in __init__
+        # and where models set them later
+        if name == "embedding" and value is not None and not (
+            isinstance(value, np.ndarray) and value.dtype == np.float32
+        ):
+            raise TypeError(
+                f"embedding must be a float32 numpy array, got {getattr(value, 'dtype', type(value).__name__)}"
+            )
+        super().__setattr__(name, value)
 
     def __repr__(self):
         if self.models is not None:
@@ -989,7 +1000,7 @@ class EntityInstance:
         embedding = entity_inst_dict.get("embedding")
         return cls(
             rep=entity_inst_dict.get("rep"),
-            embedding=np.array(embedding) if embedding is not None else None,
+            embedding=np.array(embedding, dtype=np.float32) if embedding is not None else None,
             models=_deserialize_chain_map(entity_inst_dict.get("models")),
         )
 
