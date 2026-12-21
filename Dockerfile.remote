@@ -2,8 +2,8 @@
 # extras of the models it should run, pinned by uv.lock. Launchers start
 # `python -m evedesign.remote.worker` themselves, so there is no entrypoint.
 #
-#   docker build -t evedesign-worker .                                   # core models only
-#   docker build --build-arg EXTRAS="remote esm2" -t evedesign-esm2 .    # plus a model's extras
+#   docker build -f Dockerfile.remote -t evedesign-worker .   # core models only
+#   docker build -f Dockerfile.remote --build-arg EXTRAS="remote esm2" -t evedesign-esm2 .   # plus a model's extras
 #
 # Weights: bake them in with a further RUN step, or mount them (target `mounts`).
 FROM python:3.12-slim
@@ -19,7 +19,8 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy \
 WORKDIR /opt/evedesign
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
+# --no-cache: uv's cache would otherwise stay in the layer and double the image.
 # pip in the venv: Modal builds its layers on the image with `python -m pip install ...`
-RUN uv sync --frozen --no-dev --no-editable $(printf -- '--extra %s ' $EXTRAS) \
- && uv pip install --python /opt/venv/bin/python pip \
+RUN uv sync --no-cache --frozen --no-dev --no-editable $(printf -- '--extra %s ' $EXTRAS) \
+ && uv pip install --no-cache --python /opt/venv/bin/python pip \
  && python -m pip --version && python -c "import evedesign.remote.worker"
