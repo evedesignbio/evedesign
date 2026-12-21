@@ -117,6 +117,8 @@ def instantiate_tree(spec: dict, system, data: Any, collection: list, records: l
             raise ValueError("the system of the loaded model does not agree with the given system")
         record = {"via": "serialized", "class": f"{type(obj).__module__}:{type(obj).__qualname__}",
                   "loaded": True, "rebuilt": bool(spec.get("rebuild"))}
+        if spec.get("rebuild"):  # only then did they apply
+            record["build_args"] = printable(build_args)
     else:
         cls, args, record = resolve(spec)
         shown = printable(args)
@@ -132,7 +134,8 @@ def instantiate_tree(spec: dict, system, data: Any, collection: list, records: l
         obj = cls(**args)
         if isinstance(obj, BaseModel):
             obj.build(system=system, data=data, **build_args)
-        record = {**record, "args": shown, "loaded": False, "rebuilt": False}
+        record = {**record, "args": shown, "build_args": printable(build_args),
+                  "loaded": False, "rebuilt": False}
 
     record["citations"] = getattr(obj, "citations", None)
     record["stats"] = obj.stats() if isinstance(obj, BaseModel) and obj.ready else None
@@ -180,8 +183,22 @@ def _prebuilt_record(obj: Any) -> dict:
     return {"via": "prebuilt", **record, "loaded": True, "rebuilt": False}
 
 
+SCALARS = (str, int, float, bool, type(None))
+
+
 def printable(args: dict) -> dict:
-    return {k: (v if isinstance(v, (str, int, float, bool, type(None))) else type(v).__name__) for k, v in args.items()}
+    """
+    Args as provenance records them: scalars and flat sequences of them as they are, so a run
+    shows the values it was given (an entity subset, scorer weights, ...); anything else by type
+    """
+    def shown(value):
+        if isinstance(value, SCALARS):
+            return value
+        if isinstance(value, (list, tuple)) and all(isinstance(item, SCALARS) for item in value):
+            return list(value)
+        return type(value).__name__
+
+    return {key: shown(value) for key, value in args.items()}
 
 
 def _reachable(spec: dict, prebuilt: dict) -> set[int]:

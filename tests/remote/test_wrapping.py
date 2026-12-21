@@ -92,11 +92,13 @@ def test_entity_subset_scopes_nested_models_and_data(complex_):
     data = labeled(complex_)                              # whole-system instances, as a caller has them
     instance = data.instances[0]
 
-    model, _, _ = build_local(spec, complex_, data)
+    model, _, records = build_local(spec, complex_, data)
 
     assert model.model.embedder.system == subset          # the child is built on the subset
     assert model.system == complex_                       # outward, the whole system
     assert {e for e, _ in model.positions(instance)} == {1}
+    assert records[-1]["build_args"] == {"entity_subset": [1]}   # the scope is in provenance
+    assert records[0]["build_args"] == {}                        # the embedder's own build took none
 
     # the same model trained on instances the caller filtered itself scores identically
     by_hand = SklearnPredictorOnEmbeddingsScores(
