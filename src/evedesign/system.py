@@ -134,6 +134,28 @@ def _deserialize_chain_map(s: dict[str, Any] | None) -> StructureChainMap | None
 
     return deserialized_map
 
+def _resolve_entity_subset(num_entities: int, entity_subset: Sequence[int] | None) -> list[int]:
+    """
+    Normalize a selection of entities to sorted, unique indices
+
+    Parameters
+    ----------
+    num_entities
+        Number of entities the selection refers to
+    entity_subset
+        Indices of the selected entities, or None to select all of them
+
+    Returns
+    -------
+    Indices of the selected entities, sorted and without duplicates
+    """
+    subset = sorted(set(range(num_entities) if entity_subset is None else entity_subset))
+    for entity_idx in subset:
+        if entity_idx < 0 or entity_idx >= num_entities:
+            raise ValueError(f"Invalid entity index: {entity_idx}")
+
+    return subset
+
 def _serialize_optional_list(x: Sequence[Any] | None):
     if x is None:
         return None
@@ -1088,6 +1110,35 @@ class SystemInstance(UserList[EntityInstance]):
             id=self.id
         )
 
+    def subset_entities(self, entity_subset: Sequence[int] | None = None) -> Self:
+        """
+        Reduce instance to a subset of its entity instances, keeping their order
+
+        Score, confidence, metadata and id are kept, since the reduced instance stands for the
+        same design and a model may read them (e.g. a supervised model using precomputed scores).
+        As in copy(), the entity instances are shallow copies, so a model handed the reduced
+        instance cannot write through to this one
+
+        Parameters
+        ----------
+        entity_subset
+            Indices of the entity instances to keep, or None to keep all of them
+
+        Returns
+        -------
+        Instance of the selected entity instances, in ascending index order
+        """
+        return type(self)(
+            entity_instances=[
+                self[entity_idx].copy()
+                for entity_idx in _resolve_entity_subset(len(self), entity_subset)
+            ],
+            score=self.score,
+            confidence=self.confidence,
+            metadata=self.metadata.copy() if self.metadata is not None else None,
+            id=self.id
+        )
+
     def serialize(self) -> dict[str, Any]:
         """
         Serialize system instance into JSON-compatible representation
@@ -1227,6 +1278,42 @@ class System(UserList[Entity]):
         Deep copy of system
         """
         return deepcopy(self)
+
+    def resolve_entity_subset(self, entity_subset: Sequence[int] | None = None) -> list[int]:
+        """
+        Normalize a selection of the system's entities to sorted, unique indices
+
+        Parameters
+        ----------
+        entity_subset
+            Indices of the selected entities, or None to select all entities of the system
+
+        Returns
+        -------
+        Indices of the selected entities, sorted and without duplicates
+        """
+        return _resolve_entity_subset(len(self), entity_subset)
+
+    def subset_entities(self, entity_subset: Sequence[int] | None = None) -> Self:
+        """
+        Reduce system to a subset of its entities, keeping their order
+
+        As in Entity.copy(deep=False), the entities are shallow copies, so a model handed the
+        reduced system cannot rebind their attributes on this one; use copy() for deep copies
+
+        Parameters
+        ----------
+        entity_subset
+            Indices of the entities to keep, or None to keep all of them
+
+        Returns
+        -------
+        System of the selected entities, in ascending index order
+        """
+        return type(self)([
+            self[entity_idx].copy(deep=False)
+            for entity_idx in self.resolve_entity_subset(entity_subset)
+        ])
 
     def biopolymers(self) -> Iterator[tuple[int, "BiopolymerEntity"]]:
         """

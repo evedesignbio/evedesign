@@ -1,3 +1,4 @@
+from copy import copy
 from itertools import combinations
 from typing import Sequence, Literal
 import numpy as np
@@ -132,6 +133,29 @@ class LabeledInstanceDataset:
         self.labels = labels
         self._splits = splits
         self.final_train_val_split = final_train_val_split
+
+    def subset_entities(self, entity_subset: Sequence[int] | None = None) -> "LabeledInstanceDataset":
+        """
+        Reduce every instance in the dataset to a subset of its entity instances
+
+        Labels and splits are per instance and a subset keeps every instance, so they carry
+        over unchanged
+
+        Parameters
+        ----------
+        entity_subset
+            Indices of the entity instances to keep, or None to keep all of them
+
+        Returns
+        -------
+        Dataset of the reduced instances
+        """
+        subset = copy(self)
+        subset.instances = [
+            instance.subset_entities(entity_subset) for instance in self.instances
+        ]
+
+        return subset
 
     def serialize(self) -> dict:
         """

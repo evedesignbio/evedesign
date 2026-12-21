@@ -1,6 +1,7 @@
 """evedesign.remote.wrapping and wrapped models through the remote worker."""
 
 import dill
+import numpy as np
 import pytest
 
 from evedesign.restraints.physicochemical import MolecularWeightRestraint
@@ -58,6 +59,87 @@ def test_remote_wrap_and_build_args(complex_, monkeypatch):
         sampler.generate(num_designs=1)
         assert [r.get("wrap") for r in sampler.provenance["models"]][:2] == [[{"factory": SUBSET, "args": {}}]] * 2
         assert dill.loads(sampler.fetch_serialized()[0]).entity_subset == [1]
+
+
+SUPERVISED = {
+    "class": "evedesign.models.supervised:SklearnPredictorOnEmbeddingsScores",
+    "args": {"predictor": "Ridge", "target_name": "y", "use_scores": False},
+    "models": {"embedder": {"class": "evedesign.models.embedders:BLOSUMEmbedder"}},
+}
+
+
+def labeled(complex_, entity_subset=None):
+    """Six instances of `complex_` differing in its second entity, cut to `entity_subset` if given."""
+    from evedesign.dataset import LabeledInstanceDataset
+    instances = []
+    for i, aa in enumerate("GASTVL"):
+        instance = complex_.rep_to_instance(require_reps=True).copy()
+        rep = list(instance[1].rep)
+        rep[i] = aa
+        instance[1].rep = np.array(rep, dtype="U1")
+        instances.append(instance if entity_subset is None else instance.subset_entities(entity_subset))
+    return LabeledInstanceDataset(instances=instances, labels={"y": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]})
+
+
+def test_entity_subset_scopes_nested_models_and_data(complex_):
+    """A scoped model's nested models are built on its subset, and so is its training data."""
+    from evedesign.models.embedders import BLOSUMEmbedder
+    from evedesign.models.supervised import SklearnPredictorOnEmbeddingsScores
+    from evedesign.remote.build import build_local
+
+    subset = complex_.subset_entities([1])
+    spec = {**SUPERVISED, "wrap": [SUBSET], "build_args": {"entity_subset": [1]}}
+    data = labeled(complex_)                              # whole-system instances, as a caller has them
+    instance = data.instances[0]
+
+    model, _, _ = build_local(spec, complex_, data)
+
+    assert model.model.embedder.system == subset          # the child is built on the subset
+    assert model.system == complex_                       # outward, the whole system
+    assert {e for e, _ in model.positions(instance)} == {1}
+
+    # the same model trained on instances the caller filtered itself scores identically
+    by_hand = SklearnPredictorOnEmbeddingsScores(
+        **SUPERVISED["args"], embedder=BLOSUMEmbedder().build(subset, None),
+    ).build(subset, labeled(complex_, [1]))
+    assert model.score([instance])[0].score == pytest.approx(
+        by_hand.score([instance.subset_entities([1])])[0].score)
+
+
+def test_placed_child_of_a_scoped_model_is_opened_on_its_subset(complex_, monkeypatch):
+    """A nested model opened on another target belongs to its parent's subset, not the whole system."""
+    import evedesign.remote.api as api
+    from evedesign.remote import build_local, open_built
+
+    from .test_local import LOCAL, InProcessTransport
+
+    monkeypatch.setattr(api, "launch", lambda target, image: InProcessTransport())
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+
+    spec = {**SUPERVISED, "wrap": [SUBSET], "build_args": {"entity_subset": [1]}}
+    child = spec["models"]["embedder"]
+    data = labeled(complex_)
+
+    with open_built(LOCAL, child, complex_.subset_entities([1])) as proxy:
+        model, _, _ = build_local(spec, complex_, data, prebuilt={id(child): proxy})
+        assert model.model.embedder is proxy                  # used as it is, not built again
+        assert model.score([data.instances[0]])[0].score is not None
+
+    with open_built(LOCAL, child, complex_) as whole_system:  # opened on the whole system instead
+        with pytest.raises(ValueError, match="built for a different system"):
+            build_local(spec, complex_, data, prebuilt={id(child): whole_system})
+
+
+def test_entity_subset_is_refused_where_it_cannot_be_applied(complex_):
+    """entity_subset is refused where no model applies it, and where there is no system for it."""
+    from evedesign.remote.build import build_local
+
+    spec = {"class": "evedesign.samplers.gibbs:GibbsSampler", "args": {"num_sweeps": 1},
+            "build_args": {"entity_subset": [1]}, "models": {"scorers": [MW]}}
+    with pytest.raises(ValueError, match="nothing applies it here"):
+        build_local(spec, complex_)
+    with pytest.raises(ValueError, match="needs a system"):
+        build_local({**MW, "wrap": [SUBSET], "build_args": {"entity_subset": [1]}})
 
 
 def keep(cls):

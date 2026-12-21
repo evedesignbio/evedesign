@@ -16,10 +16,11 @@ Nested models come from the spec's `models`; `args` are passed on as given.
 """
 
 from importlib import import_module
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
-from .spec import children, validate
+from .spec import children, describe, validate
 
 CARD_PATH = Path("/opt/program/README.md")  # proteingym-models layout
 
@@ -119,12 +120,15 @@ def instantiate_tree(spec: dict, system, data: Any, collection: list, records: l
     else:
         cls, args, record = resolve(spec)
         shown = printable(args)
+        # children of a node scoped to an entity subset belong to that subset, and are built
+        # before it exists, so the subset is read from the spec and not from the built model
+        child_system = _child_system(cls, spec, system, build_args)
         for name, value in (spec.get("models") or {}).items():
             if isinstance(value, list):
-                args[name] = [instantiate_tree(v, system, v.get("data"), collection, records, prebuilt)
+                args[name] = [instantiate_tree(v, child_system, v.get("data"), collection, records, prebuilt)
                               for v in value]
             else:
-                args[name] = instantiate_tree(value, system, value.get("data"), collection, records, prebuilt)
+                args[name] = instantiate_tree(value, child_system, value.get("data"), collection, records, prebuilt)
         obj = cls(**args)
         if isinstance(obj, BaseModel):
             obj.build(system=system, data=data, **build_args)
@@ -135,6 +139,29 @@ def instantiate_tree(spec: dict, system, data: Any, collection: list, records: l
     collection.append((spec, obj))
     records.append(record)
     return obj
+
+
+def _child_system(cls: type, spec: dict, system, build_args: dict):
+    """
+    The system a node's nested models are built against: its own entity subset where it has one,
+    the system it was given otherwise. `entity_subset` is relative to the system the node itself
+    was given, so nesting composes level by level with no global bookkeeping.
+
+    It is refused on a node whose build() does not take it (an unwrapped model, or one that is
+    not built at all), where it would otherwise scope the children and nothing else.
+    """
+    from evedesign.model import BaseModel
+
+    entity_subset = build_args.get("entity_subset")
+    if entity_subset is None:
+        return system
+    if system is None:
+        raise ValueError(f"{describe(spec)}: 'entity_subset' needs a system to resolve against")
+    if not (issubclass(cls, BaseModel) and "entity_subset" in signature(cls.build).parameters):
+        raise ValueError(f"{describe(spec)}: build_args has 'entity_subset', but nothing applies "
+                         f"it here, so it would scope the nested models and nothing else; a model "
+                         f"is scoped by wrapping it in evedesign.model:system_subset_model")
+    return system.subset_entities(entity_subset)
 
 
 def _prebuilt_record(obj: Any) -> dict:
@@ -173,6 +200,10 @@ def build_local(spec: dict, system=None, data: Any = None, prebuilt: dict[int, A
 
         proxy = open_built("esm2-gpu", esm2_spec, system)
         gibbs, collection, records = build_local(gibbs_spec, system, prebuilt={id(esm2_spec): proxy})
+
+    A child of a node scoped to an entity subset belongs to that subset, so open it with
+    `system.subset_entities(<that node's entity_subset>)`; opened on the whole system, the tree
+    refuses it as built for a different system.
     """
     validate(spec)
     if prebuilt:

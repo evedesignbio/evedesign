@@ -1093,34 +1093,9 @@ def system_subset_model(model_class: type[M]) -> type[M]:
         def stats(self) -> ModelStats | None:
             return self.model.stats()
 
-        @staticmethod
-        def _resolve_entity_subset(
-            system: System,
-            entity_subset: Sequence[int] | None,
-        ) -> list[int]:
-            subset = sorted(set(range(len(system)) if entity_subset is None else entity_subset))
-            for idx in subset:
-                if idx < 0 or idx >= len(system):
-                    raise ValueError(f"Invalid entity index: {idx}")
-
-            return subset
-
-        @classmethod
-        def _filter_system(
-            cls,
-            system: System,
-            entity_subset: Sequence[int] | None = None,
-        ) -> System:
-            return System([
-                system[entity_idx]
-                for entity_idx in cls._resolve_entity_subset(system, entity_subset)
-            ])
-
         def _filter_instance(self, instance) -> SystemInstance:
             # filter entity instance to subset of entities, must keep order
-            return SystemInstance([
-                instance[idx] for idx in sorted(self.entity_subset)
-            ])
+            return instance.subset_entities(self.entity_subset)
 
         def _map_entity(self, entity: int | None):
             # check and map selected entity
@@ -1144,7 +1119,7 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             entity_subset: Sequence[int] | None = None,
         ) -> tuple[bool, str]:
             return model_class.can_model(
-                cls._filter_system(system, entity_subset), data
+                system.subset_entities(entity_subset), data
             )
 
         def build(
@@ -1155,14 +1130,17 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             entity_subset: Sequence[int] | None = None,
         ) -> Self:
             # normalize subset once (None -> all entities), then derive everything from it
-            self.entity_subset = self._resolve_entity_subset(system, entity_subset)
-            self.system_subset = System([system[idx] for idx in self.entity_subset])
+            self.entity_subset = system.resolve_entity_subset(entity_subset)
+            self.system_subset = system.subset_entities(self.entity_subset)
             self.entity_subset_map = {
                 full_index: filt_index for filt_index, full_index in enumerate(self.entity_subset)
             }
             self.system_full = system
 
-            # build wrapped model on filtered system
+            # build wrapped model on the filtered system, with its data cut to the same subset
+            if isinstance(data, LabeledInstanceDataset):
+                data = data.subset_entities(self.entity_subset)
+
             self.model.build(
                 self.system_subset, data, status_callback
             )
