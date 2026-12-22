@@ -5,7 +5,7 @@ from Bio.Align import substitution_matrices
 
 from evedesign.constants import GAP, VALID_AA_SORTED
 from evedesign.model import BaseModel, Transformer
-from evedesign.system import System, SystemInstance, BiopolymerEntity
+from evedesign.system import System, SystemInstance, BiopolymerEntity, Protein
 from evedesign.types import StatusCallback
 
 
@@ -335,8 +335,8 @@ class BLOSUMEmbedder(BaseModel, Transformer):
         if len(system) == 0:
             return False, "System must contain at least one entity"
 
-        if not any(entity.type == "protein" for entity in system):
-            return False, "System must contain at least one protein entity to encode"
+        if not all(isinstance(entity, Protein) for entity in system):
+            return False, "System can only contain protein entities to encode"
 
         return True, ""
 
