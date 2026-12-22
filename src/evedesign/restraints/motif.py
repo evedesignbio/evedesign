@@ -294,13 +294,14 @@ class ExposedMotifRestraint(MotifRestraint):
             instances, scores
         )
 
-        for idx, cur_metadata in enumerate(metadata):
-            if instances_with_scores[idx].metadata is None:
-                 instances_with_scores[idx].metadata = {}
-
-            if "sites" not in instances_with_scores[idx].metadata:
-                instances_with_scores[idx].metadata["sites"] = []
-
-            instances_with_scores[idx].metadata["sites"].extend(cur_metadata)
+        for inst, hits in zip(instances_with_scores, metadata):
+            # a new dict holding a new list as copy() only shallow-copies the metadata to avoid
+            # mutating the passed-in metadata in place
+            existing: list[Site] = (inst.metadata or {}).get("sites") or []
+            inst.metadata = {
+                **(inst.metadata or {}
+                   ),
+                "sites": [*existing, *hits]
+            }
 
         return instances_with_scores

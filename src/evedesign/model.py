@@ -4,7 +4,7 @@ from typing import Self, Sequence, Any, TypeVar
 import numpy as np
 import pandas as pd
 from evedesign.dataset import LabeledInstanceDataset
-from evedesign.system import System, SystemInstance, Entity, EntityInstance, Mutant, Mutation, BiopolymerEntity
+from evedesign.system import System, SystemInstance, Entity, Mutant, Mutation, BiopolymerEntity
 from evedesign.types import StatusCallback, ModelStats, EntityPosList
 
 
@@ -1097,6 +1097,42 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             # filter entity instance to subset of entities, must keep order
             return instance.subset_entities(self.entity_subset)
 
+        def _widen(
+            self,
+            returned: SystemInstance,
+            given: SystemInstance,
+        ) -> SystemInstance:
+            """
+            A new instance over the full system, from one the wrapped model returned over its
+            subset. Metadata is preserved if available on the outer layer, not passed on
+            from the inner layer.
+
+            Parameters
+            ----------
+            returned
+                What the wrapped model returned over the subset
+            given
+                The source instance over the full system
+
+            Returns
+            -------
+            Widened instance
+            """
+            return type(given)(
+                entity_instances=[
+                    (
+                        returned[self.entity_subset_map[entity_idx]]
+                        if entity_idx in self.entity_subset_map
+                        else given[entity_idx].copy()
+                    )
+                    for entity_idx, _ in enumerate(self.system_full)
+                ],
+                score=returned.score,
+                confidence=returned.confidence,
+                metadata=given.metadata.copy() if given.metadata is not None else None,
+                id=returned.id,
+            )
+
         def _map_entity(self, entity: int | None):
             # check and map selected entity
             if entity is not None:
@@ -1185,16 +1221,10 @@ def system_subset_model(model_class: type[M]) -> type[M]:
                 instances_filt, status_callback
             )
 
-            # copy original instances and assign scores/confidences from filtered instances
-            instances_full = [
-                inst.copy() for inst in instances
+            return [
+                self._widen(returned, given)
+                for returned, given in zip(instances_filt_scored, instances, strict=True)
             ]
-
-            for inst_full, inst_filt in zip(instances_full, instances_filt_scored):
-                inst_full.score = inst_filt.score
-                inst_full.confidence = inst_filt.confidence
-
-            return instances_full
 
         def score_conditional(
             self,
@@ -1296,6 +1326,8 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             instances_full = self.system.mutate(instance, mutants)
             assert len(instances_full) == len(instances_filt_scored), "Instance list length mismatch"
 
+            # the entity instances have to come from mutating the full system, so the wrapped
+            # model's score and confidence are carried across rather than its instances widened
             for inst_full, inst_filt in zip(instances_full, instances_filt_scored):
                 inst_full.score = inst_filt.score
                 inst_full.confidence = inst_filt.confidence
@@ -1322,20 +1354,10 @@ def system_subset_model(model_class: type[M]) -> type[M]:
                 instances_filt, entity_mapped, status_callback
             )
 
-            # update transformed instances by filling in original entity instances from full instances
-            # for entities not covered by subset model
-            for instance_transformed, instance_full in zip(instances_transformed, instances):
-                entity_instances = [
-                    (
-                        instance_transformed[self.entity_subset_map[entity_idx]]
-                        if entity_idx in self.entity_subset_map
-                        else instance_full[entity_idx]
-                    )
-                    for entity_idx, _ in enumerate(self.system_full)
-                ]
-                instance_transformed.data = entity_instances
-
-            return instances_transformed
+            return [
+                self._widen(returned, given)
+                for returned, given in zip(instances_transformed, instances, strict=True)
+            ]
 
         def generate(
             self,
@@ -1372,19 +1394,13 @@ def system_subset_model(model_class: type[M]) -> type[M]:
                 status_callback=status_callback
             )
 
-            # update designs by filling unspecified instances for entities not covered by subset model
-            for instance in designs:
-                entity_instances = [
-                    (
-                        instance[self.entity_subset_map[entity_idx]]
-                        if entity_idx in self.entity_subset_map
-                        else EntityInstance()
-                    )
-                    for entity_idx, _ in enumerate(self.system_full)
-                ]
-                instance.data = entity_instances
+            # an entity not designed receives the rep from the system, do not validate
+            # as these parts of the system might be designed elsewhere in the tree
+            system_instance = self.system_full.rep_to_instance(validate=False)
 
-            return designs
+            return [
+                self._widen(design, system_instance) for design in designs
+            ]
 
     # remove methods which are not present on parent (eg transform) so it behaves
     # exactly the same to the outside world

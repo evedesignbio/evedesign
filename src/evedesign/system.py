@@ -1114,10 +1114,9 @@ class SystemInstance(UserList[EntityInstance]):
         """
         Reduce instance to a subset of its entity instances, keeping their order
 
-        Score, confidence, metadata and id are kept, since the reduced instance stands for the
-        same design and a model may read them (e.g. a supervised model using precomputed scores).
-        As in copy(), the entity instances are shallow copies, so a model handed the reduced
-        instance cannot write through to this one
+        Score, confidence and id are set from inner layer, metadata is retained from
+        outer layer to avoid unnecessary complexity from ensuring consistency
+        and merging.
 
         Parameters
         ----------
@@ -1128,14 +1127,12 @@ class SystemInstance(UserList[EntityInstance]):
         -------
         Instance of the selected entity instances, in ascending index order
         """
+        kept = _resolve_entity_subset(len(self), entity_subset)
         return type(self)(
-            entity_instances=[
-                self[entity_idx].copy()
-                for entity_idx in _resolve_entity_subset(len(self), entity_subset)
-            ],
+            entity_instances=[self[entity_idx].copy() for entity_idx in kept],
             score=self.score,
             confidence=self.confidence,
-            metadata=self.metadata.copy() if self.metadata is not None else None,
+            metadata=None,
             id=self.id
         )
 
@@ -1675,7 +1672,11 @@ class System(UserList[Entity]):
             for entity, entity_instance in zip(self.data, instance)
         ])
 
-    def rep_to_instance(self, require_reps: bool = False) -> SystemInstance:
+    def rep_to_instance(
+        self,
+        require_reps: bool = False,
+        validate: bool = True,
+    ) -> SystemInstance:
         """
         Transform system into its own system instance
         (e.g. for scoring WT sequence that design was started from),
@@ -1689,6 +1690,8 @@ class System(UserList[Entity]):
         ----------
         require_reps
             Set to True if all entities must have a defined rep
+        validate
+            If True, ensure that the created instance is valid (e.g. does not contain mask symbols)
 
         Returns
         -------
@@ -1699,7 +1702,8 @@ class System(UserList[Entity]):
             for entity in self.data
         ])
 
-        self.valid_instance(instance, require_reps=require_reps, raise_invalid=True)
+        if validate:
+            self.valid_instance(instance, require_reps=require_reps, raise_invalid=True)
 
         return instance
 

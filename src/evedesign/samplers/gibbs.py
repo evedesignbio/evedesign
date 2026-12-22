@@ -58,9 +58,6 @@ class GibbsSampler(Generator):
      each scorer can optimize individually for its bottlenecks (e.g. number of GPUs, available CPUs,
      memory, ...), and to keep the sampler implementation as lean as possible.
 
-     TODO: may decouple/parallelize GPU-based and CPU-based computations with multiprocessing,
-      so the CPU-based computations happen in parallel to heavy GPU-based computations
-
     2. Current implementation assumes for simplicity that all chains have the same length;
      this requirement could be relaxed eventually to each chain can have its own length (however fixed
      along chain!)

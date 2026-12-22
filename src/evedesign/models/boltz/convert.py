@@ -409,8 +409,13 @@ def prediction_to_instance(
     # value (e.g. "confidence_score") of the best-ranked
     # diffusion sample (model_0). Per-sample scores for
     # all ranks are stored in metadata["scores"].
+    if not best_confidence:
+        raise ValueError(
+            "Boltz-2 wrote no confidence output for the best-ranked sample (model_0)"
+        )
+
     score = best_confidence.get(score_attribute, None)
-    if score is None and best_confidence:
+    if score is None:
         raise ValueError(
             f"'{score_attribute}' not found in Boltz-2 "
             f"confidence output. "
@@ -421,7 +426,7 @@ def prediction_to_instance(
     # confidence_attribute value (e.g. "complex_plddt")
     # of the best-ranked diffusion sample (model_0).
     confidence_val = best_confidence.get(confidence_attribute, None)
-    if confidence_val is None and best_confidence:
+    if confidence_val is None:
         raise ValueError(
             f"'{confidence_attribute}' not found in Boltz-2 "
             f"confidence output. "
