@@ -72,6 +72,26 @@ def gpu_flags(target: Target) -> list[str]:
     return ["--gpus", f'"device={",".join(devices)}"'] if devices else []
 
 
+# what configures the docker/podman CLI itself; none of these holds a secret
+CLI_VARIABLES = frozenset({
+    "PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "LD_PRELOAD", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_API_VERSION",
+    "CONTAINER_HOST", "CONTAINERS_CONF", "CONTAINERS_STORAGE_CONF",
+})
+
+
+def _cli_reads(key: str) -> bool:
+    """A target's value for such a variable must not reach the CLI's environment: it goes into argv."""
+    return key in CLI_VARIABLES
+
+
+def _repository(reference: str) -> str:
+    """An image reference without tag, digest and Docker Hub's implied prefixes."""
+    head, slash, last = reference.split("@", 1)[0].rpartition("/")
+    name = head + slash + last.split(":", 1)[0]
+    return name.removeprefix("docker.io/").removeprefix("library/")
+
+
 def container_argv(target: Target, image: str, name: str | None = None) -> list[str]:
     argv = [
         target.launcher, "run", "-i", "--rm", "--init",
@@ -81,6 +101,8 @@ def container_argv(target: Target, image: str, name: str | None = None) -> list[
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--shm-size", target.options.get("shm_size", "2g"),
         "--env", "HOME=/tmp", "--env", "UV_NO_SYNC=1",
+        # the uid has no passwd entry in the image: getpass.getuser() needs one of these
+        "--env", "USER=evedesign", "--env", "LOGNAME=evedesign",
     ]
     if target.options.get("network_mode"):
         argv += ["--network", target.options["network_mode"]]  # e.g. "none": no network at all
@@ -88,14 +110,15 @@ def container_argv(target: Target, image: str, name: str | None = None) -> list[
         argv += ["--cpus", str(target.cpus)]
     for key, value in thread_env(target.cpus).items():
         argv += ["--env", f"{key}={value}"]
-    for key, _ in target.env:
+    for key, value in target.env:
         # by name: the value comes from the docker CLI's environment (see Docker.start),
-        # so values such as tokens never appear in argv (ps, docker inspect)
-        argv += ["--env", key]
+        # so values such as tokens never appear in argv (ps, docker inspect). Except for
+        # variables the CLI reads itself, which must not be changed for it
+        argv += ["--env", f"{key}={value}" if _cli_reads(key) else key]
     for mount in target.mounts:
         source, _, rest = mount.partition(":")
         dest, _, mode = rest.partition(":")
-        spec = f"type=bind,source={os.path.abspath(source)},target={dest}"
+        spec = f"type=bind,source={os.path.abspath(os.path.expanduser(source))},target={dest}"
         argv += ["--mount", spec + (",readonly" if mode == "ro" else "")]
     entrypoint, *args = WORKER
     return argv + gpu_flags(target) + ["--entrypoint", entrypoint, image, *args]
@@ -106,6 +129,11 @@ class Docker(Launcher):
     # network_mode: --network for the container, e.g. "none" for models that need no network
     options = {"shm_size": "2g", "network_mode": None}
     renumbers_gpus = True
+
+    def validate(self, target: Target) -> None:
+        super().validate(target)
+        if any(":" not in mount for mount in target.mounts):
+            raise ValueError(f"target {target.name!r}: {self.name} mounts need a destination, source:dest[:ro]")
 
     def pin(self, target: Target) -> dict[str, Any]:
         out = subprocess.run(
@@ -118,12 +146,14 @@ class Docker(Launcher):
         info = json.loads(out.stdout)
         digests = info.get("RepoDigests") or []
         if digests:
-            return {"image_id": info["Id"], "pinned_image": digests[0], "local_only": False}
+            wanted = _repository(target.image)  # an image may carry digests from several registries
+            digest = next((d for d in digests if _repository(d) == wanted), digests[0])
+            return {"image_id": info["Id"], "pinned_image": digest, "local_only": False}
         # reproducible on this machine until pushed
         return {"image_id": info["Id"], "pinned_image": info["Id"], "local_only": True}
 
     def start(self, target: Target, image: str | None) -> Transport:
-        env = {**os.environ, **dict(target.env)}
+        env = {**os.environ, **{k: v for k, v in target.env if not _cli_reads(k)}}
         name = f"evedesign-{uuid.uuid4().hex[:12]}"  # so a timeout can stop the container itself
         return StdioTransport(container_argv(target, image, name), f"{target.launcher} {image}", env=env,
                               kill_argv=[target.launcher, "kill", name])
@@ -139,14 +169,19 @@ class Apptainer(Launcher):
     def pin(self, target: Target) -> dict[str, Any]:
         from .provenance import file_sha256
 
-        return {"sha256": file_sha256(target.image), "pinned_image": target.image}
+        sha256 = file_sha256(target.image)
+        if target.locked_sha256 and sha256 != target.locked_sha256:
+            raise LookupError(f"target {target.name!r}: {target.image} is not the file in the lock "
+                              f"(sha256 {sha256}, locked {target.locked_sha256})")
+        return {"sha256": sha256, "pinned_image": target.image}
 
     def start(self, target: Target, image: str | None) -> Transport:
         argv = ["apptainer", "exec", "--containall"]
-        if target.gpus != "none" and transport._has_nvidia():
+        if (target.gpus != "none" and transport._has_nvidia()
+                and (not isinstance(target.gpus, str) or POOL.devices())):  # not on a CPU-only allocation
             argv.append("--nv")
         for mount in target.mounts:
-            argv += ["--bind", mount]
+            argv += ["--bind", os.path.expanduser(mount)]
         # APPTAINERENV_KEY sets KEY inside the container; values stay out of argv
         values = {"UV_NO_SYNC": "1", **thread_env(target.cpus), **dict(target.env)}
         if not isinstance(target.gpus, str):

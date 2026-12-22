@@ -40,7 +40,17 @@ def read_card() -> tuple[dict, str] | None:
     text = CARD_PATH.read_text()
     if not text.startswith("---"):
         return None
-    return yaml.safe_load(text.split("---", 2)[1]) or {}, hashlib.sha256(text.encode()).hexdigest()
+    parts = text.split("---", 2)
+    try:
+        meta = (yaml.safe_load(parts[1]) or {}) if len(parts) == 3 else None
+    except yaml.YAMLError:
+        meta = None
+    if not isinstance(meta, dict):
+        from loguru import logger
+
+        logger.warning(f"{CARD_PATH}: front matter is not a closed YAML mapping; the model card is ignored")
+        return None
+    return meta, hashlib.sha256(text.encode()).hexdigest()
 
 
 def _import(path: str) -> type:
@@ -99,7 +109,7 @@ def instantiate_tree(spec: dict, system, data: Any, collection: list, records: l
 
     if prebuilt is not None and id(spec) in prebuilt:
         obj = prebuilt[id(spec)]
-        if system is not None and isinstance(obj, BaseModel) and obj.system != system:
+        if _other_system(obj, system):
             raise ValueError(f"prebuilt model for {spec.get('class') or spec.get('key')!r} was built "
                              f"for a different system")
         collection.append((spec, obj))
@@ -113,7 +123,7 @@ def instantiate_tree(spec: dict, system, data: Any, collection: list, records: l
         obj = dill.loads(spec["serialized"])
         if spec.get("rebuild"):
             obj.build(system=system, data=data, **build_args)
-        elif system is not None and isinstance(obj, BaseModel) and obj.system != system:
+        elif _other_system(obj, system):
             raise ValueError("the system of the loaded model does not agree with the given system")
         record = {"via": "serialized", "class": f"{type(obj).__module__}:{type(obj).__qualname__}",
                   "loaded": True, "rebuilt": bool(spec.get("rebuild"))}
@@ -142,6 +152,17 @@ def instantiate_tree(spec: dict, system, data: Any, collection: list, records: l
     collection.append((spec, obj))
     records.append(record)
     return obj
+
+
+def _other_system(obj: Any, system) -> bool:
+    """Whether a ready-made object belongs to another system than the given one. Covers samplers,
+    which have a system but are not BaseModels; an unbuilt BaseModel has none, and counts as other."""
+    from evedesign.model import BaseModel, _Core
+
+    if system is None or not isinstance(obj, _Core):
+        return False
+    own = getattr(obj, "system", None)
+    return (own is not None or isinstance(obj, BaseModel)) and own != system
 
 
 def _child_system(cls: type, spec: dict, system, build_args: dict):

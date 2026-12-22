@@ -8,9 +8,12 @@ orchestrator gives the worker no EOF here: its lease ends it, and the Sandbox wi
 `modal` extra and Modal credentials (`modal token new`).
 """
 
+import codecs
 import sys
 import threading
-from typing import Any
+from typing import Any, Mapping
+
+from loguru import logger
 
 from . import protocol
 from .config import Target
@@ -24,6 +27,7 @@ from .transport import Transport, thread_env
 IDLE_ENTRYPOINT = ("sleep", "infinity")
 
 DEFAULT_CPUS = 1     # without `cpus`, Modal would reserve an eighth of a core
+IDLE_TIMEOUT = 600   # s; ends a Sandbox no worker was started in. A running worker is activity
 CHUNK = 4 << 20      # Modal refuses a single stdin write somewhere between 16 and 32 MiB
 
 
@@ -57,6 +61,19 @@ class Modal(Launcher):
                                                  and all(map(mib, memory)) and memory[0] <= memory[1])):
             raise ValueError(f"target {target.name!r}: memory is MiB (e.g. 16384) or [request, limit], "
                              f"not {memory!r}")
+        options, strings = target.options, lambda v: all(isinstance(item, str) for item in v)
+        checks = (
+            ("timeout", type(options["timeout"]) is int and 1 <= options["timeout"] <= 24 * 3600,
+             "seconds, 1 to 86400"),
+            ("allow_tags", isinstance(options["allow_tags"], bool), "true or false"),
+            ("secrets", isinstance(options["secrets"], (list, tuple)) and strings(options["secrets"]),
+             "a list of Modal secret names"),
+            ("volumes", isinstance(options["volumes"], Mapping) and strings(options["volumes"])
+             and strings(options["volumes"].values()), "a mapping of mount path to volume name"),
+        )
+        for key, valid, expected in checks:
+            if not valid:
+                raise ValueError(f"target {target.name!r}: {key} must be {expected}, not {options[key]!r}")
 
     def pin(self, target: Target) -> dict[str, Any]:
         # Every Sandbox pulls its image again, so a tag that moves mid-run would mix two images
@@ -72,6 +89,9 @@ class Modal(Launcher):
         return record
 
     def start(self, target: Target, image: str | None) -> Transport:
+        if target.gpus == "auto" and not target.options["gpu_type"]:
+            logger.warning(f"target {target.name!r}: no gpu_type, so the Sandbox has no GPU; "
+                           f"set gpus = \"none\" if that is intended")
         return ModalTransport(target, image)
 
 
@@ -104,17 +124,20 @@ class ModalTransport(Transport):
         self._hint = f"; it may have run out of its memory limit of {limit} MiB (raise `memory`)" if limit else ""
         app = modal.App.lookup(options["app"], create_if_missing=True)
         secrets = [modal.Secret.from_name(name) for name in options["secrets"]]
-        if target.env:
-            secrets.append(modal.Secret.from_dict(dict(target.env)))
-        # the lease from the start: a worker whose orchestrator dies before hello still ends
-        secrets.append(modal.Secret.from_dict({**thread_env(cpus), protocol.END_CONTAINER: "1",
+        env = dict(target.env)
+        if env:
+            secrets.append(modal.Secret.from_dict(env))
+        # the lease from the start: a worker whose orchestrator dies before hello still ends.
+        # target.env wins over the thread counts, as with the other launchers
+        threads = {k: v for k, v in thread_env(cpus).items() if k not in env}
+        secrets.append(modal.Secret.from_dict({**threads, protocol.END_CONTAINER: "1",
                                                protocol.LEASE: str(target.lease)}))
         self._sandbox = modal.Sandbox.create(
             *IDLE_ENTRYPOINT,
             app=app, image=registry_image(modal, image, options["registry_secret"]),
             gpu=None if target.gpus == "none" else options["gpu_type"], cpu=cpus,
             memory=tuple(memory) if isinstance(memory, (list, tuple)) else memory,
-            timeout=options["timeout"], secrets=secrets,
+            timeout=options["timeout"], idle_timeout=min(IDLE_TIMEOUT, options["timeout"]), secrets=secrets,
             volumes={path: modal.Volume.from_name(name) for path, name in options["volumes"].items()},
         )
         try:
@@ -131,9 +154,16 @@ class ModalTransport(Transport):
 
     def _forward_stderr(self) -> None:
         try:
+            binary = getattr(sys.stderr, "buffer", None)  # none in Jupyter or under a captured stderr
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
             for chunk in self._proc.stderr:
-                sys.stderr.buffer.write(chunk)
+                if binary is not None:
+                    binary.write(chunk)
+                else:
+                    sys.stderr.write(decoder.decode(chunk))
                 sys.stderr.flush()
+            if binary is None:
+                sys.stderr.write(decoder.decode(b"", final=True))  # a character cut off at the end
         except Exception:  # noqa: BLE001 -- logs are best effort; the result path is unaffected
             pass
 

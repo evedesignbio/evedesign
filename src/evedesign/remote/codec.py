@@ -135,7 +135,7 @@ def _series_from_bytes(data: bytes):
 def _default(obj: Any) -> Any:
     from evedesign.system import Mutation, System, SystemInstance
 
-    # not imported (it pulls in sklearn) unless a dataset can exist in this process
+    # looked up, not imported: an object can only be a dataset if the module is already loaded
     dataset = sys.modules.get("evedesign.dataset")
     if dataset is not None and isinstance(obj, dataset.LabeledInstanceDataset):
         return msgpack.ExtType(_DATASET, dumps(obj.serialize()))
@@ -143,6 +143,10 @@ def _default(obj: Any) -> Any:
         return msgpack.ExtType(_SYSTEM, dumps(obj.serialize()))
     if isinstance(obj, SystemInstance):
         return msgpack.ExtType(_INSTANCE, dumps(obj.serialize()))
+    if isinstance(obj, (np.ndarray, np.generic)) and obj.dtype.hasobject and obj.dtype != object:
+        # its bytes would be pointers into this process
+        raise CodecError(f"cannot send a structured array with object fields ({obj.dtype}); "
+                         f"send the fields as separate arrays")
     if isinstance(obj, np.ndarray):
         if obj.dtype == object:
             return msgpack.ExtType(_OBJECT_ARRAY, dumps([list(obj.shape), list(obj.ravel())]))
@@ -203,7 +207,10 @@ def _ext_hook(code: int, data: bytes) -> Any:
         return np.frombuffer(raw, dtype=descr_to_dtype(descr)).reshape(shape).copy()
     if code == _SCALAR:
         descr, raw = loads(data)
-        return np.frombuffer(raw, dtype=descr_to_dtype(descr)).reshape(())[()].copy()
+        dtype = descr_to_dtype(descr)
+        if dtype.itemsize == 0:  # np.str_(""), np.bytes_(b""): no buffer to read
+            return dtype.type()
+        return np.frombuffer(raw, dtype=dtype).reshape(())[()].copy()
     if code == _OBJECT_ARRAY:
         shape, items = loads(data)
         return _object_array(items).reshape(shape)

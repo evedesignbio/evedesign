@@ -21,7 +21,7 @@ image = "/srv/sif/esmc.sif"
 # Modal: per-model GPU type; private registry and HF token as Modal secrets
 [targets.esm2-modal]
 launcher = "modal"
-image = "ghcr.io/<org>/esm2:2026.11"
+image = "ghcr.io/<org>/esm2@sha256:<digest>"   # Modal takes digests only
 gpu_type = "L40S"
 registry_secret = "ghcr-pull"
 secrets = ["huggingface"]
@@ -31,6 +31,6 @@ start_timeout = 900
 # a whole placed tree (sampler + scorers) in one Modal container
 [targets.modal-full]
 launcher = "modal"
-image = "ghcr.io/<org>/evedesign-full:2026.11"
+image = "ghcr.io/<org>/evedesign-full@sha256:<digest>"   # Modal takes digests only
 gpu_type = "H100"
 timeout = 7200

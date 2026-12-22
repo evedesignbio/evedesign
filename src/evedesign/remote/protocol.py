@@ -16,7 +16,8 @@ _HEADER = struct.Struct(">I")
 
 # Largest frame accepted, so a misbehaving peer cannot make this side allocate
 # arbitrary memory. Serialized models travel as one frame: raise it for large ones.
-MAX_FRAME = int(os.environ.get("EVEDESIGN_REMOTE_MAX_FRAME_MB", "2048")) << 20
+# The 4-byte length caps it just below 4 GiB.
+MAX_FRAME = min(int(os.environ.get("EVEDESIGN_REMOTE_MAX_FRAME_MB", "2048")), 4095) << 20
 
 # The worker writes this before its first frame. Whatever arrives before it on the
 # same stream (login banners, scheduler or container-runtime messages) is skipped
@@ -54,9 +55,21 @@ class SessionLost(RuntimeError):
 def write_frame(stream: BinaryIO, message: dict[str, Any]) -> int:
     body = codec.dumps(message)
     _check_length(len(body))  # fail here, where the error can still be reported
-    stream.write(_HEADER.pack(len(body)) + body)
-    stream.flush()
+    write_all(stream, _HEADER.pack(len(body)) + body)
     return len(body)
+
+
+def write_all(stream: BinaryIO, data: bytes) -> None:
+    """Write every byte: a raw stream may take only part, e.g. when a signal arrives mid-write."""
+    view = memoryview(data)
+    while view:
+        written = stream.write(view)
+        if written is None:  # a non-blocking stream that is full; ours are blocking
+            raise BlockingIOError("stream is not ready for writing")
+        if written == 0:
+            raise BrokenPipeError("stream takes no more data")
+        view = view[written:]
+    stream.flush()
 
 
 def read_exact(stream: BinaryIO, n: int) -> bytes:

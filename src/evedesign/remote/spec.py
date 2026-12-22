@@ -50,6 +50,17 @@ def validate(spec: Any, where: str = "spec") -> None:
         if spec.get(name) is not None and not isinstance(spec[name], Mapping):
             raise TypeError(f"{where}.{name}: must be a dictionary")
 
+    wrap = spec.get("wrap")
+    if wrap is not None:
+        if not isinstance(wrap, (list, tuple)):
+            raise TypeError(f"{where}.wrap: must be a list of factories, not a {type(wrap).__name__}")
+        for i, entry in enumerate(wrap):
+            factory = entry.get("factory") if isinstance(entry, Mapping) else entry
+            args = entry.get("args") if isinstance(entry, Mapping) else None
+            if not isinstance(factory, str) or not (args is None or isinstance(args, Mapping)):
+                raise TypeError(f"{where}.wrap[{i}]: must be \"module:factory\" or "
+                                f"{{\"factory\": \"module:factory\", \"args\": {{...}}}}")
+
     if "serialized" in spec:
         extra = set(spec) - LOADED_FIELDS
         if extra:

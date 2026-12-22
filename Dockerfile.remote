@@ -24,9 +24,13 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy \
 
 WORKDIR /opt/evedesign
 COPY pyproject.toml uv.lock README.md ./
+# the dependencies in their own layer, so a source change does not reinstall them
+RUN uv sync --no-cache --frozen --no-dev --no-install-project $(printf -- '--extra %s ' $EXTRAS)
 COPY src ./src
 # --no-cache: uv's cache would otherwise stay in the layer and double the image.
 # pip in the venv: Modal builds its layers on the image with `python -m pip install ...`
 RUN uv sync --no-cache --frozen --no-dev --no-editable $(printf -- '--extra %s ' $EXTRAS) \
  && uv pip install --no-cache --python /opt/venv/bin/python pip \
  && python -m pip --version && python -c "import evedesign.remote.worker"
+# workers run as the caller's uid, which cannot write to /opt/evedesign
+WORKDIR /tmp

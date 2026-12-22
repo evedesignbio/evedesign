@@ -48,11 +48,16 @@ def collect_environment(seed: int | None = None) -> dict[str, Any]:
     if "torch" in sys.modules or _version("torch"):
         env["torch"] = _version("torch")
     if shutil.which("nvidia-smi"):
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
-            capture_output=True, text=True,
-        )
-        env["gpus"] = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            out = None
+        # on failure (e.g. a CUDA image run without GPUs) stdout holds the error text, not GPUs
+        env["gpus"] = [line.strip() for line in out.stdout.splitlines() if line.strip()] \
+            if out is not None and out.returncode == 0 else []
     return env
 
 
@@ -86,7 +91,7 @@ def _file_sha256(path: str, size: int, mtime: float) -> str:
 
 def file_sha256(path: str | Path) -> str:
     st = os.stat(path)
-    return _file_sha256(str(path), st.st_size, st.st_mtime)
+    return _file_sha256(str(path), st.st_size, st.st_mtime_ns)
 
 
 def pin(target) -> dict[str, Any]:
@@ -138,6 +143,8 @@ def compare_build_environment(stored: dict[str, Any], current: dict[str, Any]) -
     s_l, c_l = stored.get("launcher") or {}, current.get("launcher") or {}
     if s_l.get("pinned_image") and s_l.get("pinned_image") != c_l.get("pinned_image"):
         issues.append(f"image {s_l.get('pinned_image')} -> {c_l.get('pinned_image')}")
+    if s_l.get("sha256") and s_l.get("sha256") != c_l.get("sha256"):
+        issues.append("image file contents differ (sha256)")
     s_e, c_e = stored.get("environment") or {}, current.get("environment") or {}
     if s_e.get("packages_sha256") != c_e.get("packages_sha256"):
         issues.append("installed packages differ")

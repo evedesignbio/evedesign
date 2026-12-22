@@ -11,11 +11,15 @@ A model is named by a string (a key or a class path), a spec dictionary, or noth
 `<launcher>:<image>` shortcut, or a dictionary; see config.py.
 """
 
+import os
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Mapping, Self
 
+from loguru import logger
+
+from . import protocol
 from . import provenance as prov
 from .config import Infra, derive_seed
 from .proxy import RemoteModel, make_proxy
@@ -33,23 +37,45 @@ def _open(target: TargetLike, op: str, kwargs: dict, seed: int | None, infra: In
     target = Infra.coerce(infra).resolve(target)
     launcher = prov.pin(target)
     transport = launch(target, launcher.get("pinned_image"))
+    devices = None
     try:
         hello = transport.request(
             "hello", protocol_version=PROTOCOL_VERSION, surface=surface_hash(), seed=seed, launcher=launcher,
             lease=target.lease or None, timeout=target.start_timeout,
         )
+        _send_limits(transport, target)
         transport.keep_alive(target.lease)
         devices = offer_devices(target)
         descriptor = transport.request(op, **kwargs, devices=devices.as_message())
         settle_devices(devices, descriptor["cuda_visible_devices"])
         launcher["cuda_visible_devices"] = descriptor["cuda_visible_devices"]
     except BaseException:
+        if devices is not None and "cuda_visible_devices" not in launcher:
+            settle_devices(devices, None)  # the model never opened: its GPU slot is free again
         transport.close()
         raise
     # CUDA facts come with the model, collected after the worker chose its devices
     environment = {**hello["environment"], **descriptor.get("environment", {})}
     record = {"launcher": launcher, "environment": environment, "spec": _recordable(kwargs["spec"])}
     return make_proxy(transport, descriptor, f"{describe(kwargs['spec'])}@{target.name}", record)
+
+
+def _send_limits(transport, target) -> None:
+    """Pass a raised frame limit on to the worker, which reads only its own environment."""
+    if "EVEDESIGN_REMOTE_MAX_FRAME_MB" not in os.environ:
+        return
+    try:
+        transport.request("limits", max_frame=protocol.MAX_FRAME, timeout=target.start_timeout)
+    except protocol.RemoteError as exc:  # an older worker: it keeps its own limit
+        logger.warning(f"{target.name}: the worker did not take the frame limit ({exc})")
+
+
+def _check_unbuilt(spec: dict) -> None:
+    """open_model takes neither nested nor stored models."""
+    if spec.get("models"):
+        raise ValueError("a spec with nested models is opened with open_built")
+    if "serialized" in spec:
+        raise ValueError("a stored model is opened with open_built or reload_model")
 
 
 def _recordable(spec: dict) -> dict:
@@ -74,10 +100,7 @@ def open_model(target: TargetLike, model: ModelLike = None, /, *, seed: int | No
     `seed` seeds the worker's global random generators (random, numpy, torch).
     """
     spec = as_spec(model)
-    if spec.get("models"):
-        raise ValueError("a spec with nested models is opened with open_built")
-    if "serialized" in spec:
-        raise ValueError("a stored model is opened with open_built or reload_model")
+    _check_unbuilt(spec)
     return _open(target, "open_model", {"spec": spec}, seed, infra)
 
 
@@ -119,9 +142,13 @@ def probe(target: TargetLike, infra: InfraLike = None) -> dict:
     try:
         hello = transport.request("hello", protocol_version=PROTOCOL_VERSION, surface=surface_hash(),
                                   launcher=launcher, timeout=target.start_timeout)
+        try:
+            cuda = transport.request("cuda", timeout=target.start_timeout)
+        except protocol.RemoteError:  # an older worker
+            cuda = {}
     finally:
         transport.close()
-    return {"launcher": launcher, "environment": hello["environment"]}
+    return {"launcher": launcher, "environment": {**hello["environment"], **cuda}}
 
 
 class Session:
@@ -152,6 +179,7 @@ class Session:
                    seed: int | None = None) -> RemoteModel:
         """As module-level open_model; closed with the session, seeded from the session seed."""
         spec = as_spec(model)
+        _check_unbuilt(spec)  # before the seed counter moves
         return self._keep(open_model(target, spec, seed=self._seed(spec, seed), infra=self.infra))
 
     def open_built(self, target: TargetLike, model: ModelLike, system=None, data: Any = None, /, *,
@@ -170,14 +198,17 @@ class Session:
         models in the same order. If one fails to start, the others are closed again
         and its error is raised, with a note naming the entry.
         """
-        entries = []
+        checked = []
         for entry in models:
             target, model, *rest = entry
             options = dict(rest[0]) if rest else {}
             if set(options) - {"seed"}:
                 raise ValueError(f"open_all: unknown options {sorted(set(options) - {'seed'})}; only 'seed'")
             spec = as_spec(model)  # every spec is checked before any worker starts
-            entries.append((target, spec, self._seed(spec, options.get("seed"))))
+            _check_unbuilt(spec)
+            self.infra.resolve(target)  # raises for an unknown or invalid target
+            checked.append((target, spec, options.get("seed")))
+        entries = [(target, spec, self._seed(spec, seed)) for target, spec, seed in checked]
         pool = ThreadPoolExecutor(max_workers=max(1, len(entries)))
         futures = [pool.submit(open_model, t, spec, seed=seed, infra=self.infra) for t, spec, seed in entries]
         try:

@@ -22,7 +22,10 @@ def _infra(args) -> Infra:
 
 def cmd_build(args) -> int:
     zoo = Path(args.zoo)
-    models = args.models or sorted(p.name for p in zoo.iterdir() if (p / "Dockerfile").exists())
+    recipe = "Singularity.def" if args.apptainer else "Dockerfile"
+    models = args.models or sorted(p.name for p in zoo.iterdir() if (p / recipe).exists())
+    if args.apptainer:
+        Path(args.sif_dir).mkdir(parents=True, exist_ok=True)
     failed = []
     for model in models:
         folder = zoo / model
@@ -68,7 +71,9 @@ def cmd_lock(args) -> int:
     infra = Infra.load(args.infra)
     data = write_lock(infra, args.targets or infra.names(), args.output)
     for model in data["models"]:
-        print(f"{model['launcher']['target']:24} {model['launcher']['pinned_image']}")
+        launcher = model["launcher"]
+        pinned = launcher.get("pinned_image", "not pinned (command target): refused under this lock")
+        print(f"{launcher['target']:24} {pinned}")
     return 0
 
 

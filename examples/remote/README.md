@@ -232,7 +232,8 @@ Unknown keys and settings raise as soon as the file is read. `Infra.coerce(x)` t
 mapping or file into an `Infra`, and `Infra.to_dict()` gives the same data back.
 
 To pin every image to an exact version, pass a lock file made with
-`evedesign-remote lock` (a run's provenance file works too). Under a lock, only the named
+`evedesign-remote lock` (a run's provenance file works too). A `.sif` is checked against its
+locked hash. Under a lock, only the named
 targets it lists can be used; shortcuts and one-off dictionaries are refused:
 
 ```python
@@ -254,7 +255,7 @@ Which model of a pipeline runs where (placement) is part of evedesign-server
 | `gpus` | `"auto"` | `"auto"`, `"none"`, or a list of devices such as `[0, 1]` (see below) |
 | `cpus` | no limit | caps the threads numeric libraries use; also a hard limit for docker/podman and a reservation on Modal |
 | `env` | — | environment variables for the worker |
-| `mounts` | — | folders to make visible: `["/data/weights:/models:ro"]` (docker, podman, apptainer) |
+| `mounts` | — | folders to make visible: `["/data/weights:/models:ro"]` as `source:dest[:ro\|rw]`, no commas (docker, podman, apptainer; apptainer also takes just a path) |
 | `start_timeout` | none | seconds to wait for the worker to start; then it is stopped and you get a `TimeoutError` |
 | `call_timeout` | none | seconds one call may take; then the worker is stopped and the model can't be used any more |
 | `lease` | `300` | seconds an idle worker waits for a message before it takes the orchestrator to be gone and exits (on Modal, with its Sandbox); the orchestrator pings meanwhile. `0` turns it off |
@@ -493,8 +494,10 @@ transport does.
   `no-new-privileges`). Set `network_mode = "none"` on a docker/podman target for models
   that need no network. Environment variables are passed by name, so values such as
   tokens stay out of command lines.
-- **Frames** over `EVEDESIGN_REMOTE_MAX_FRAME_MB` (default 2048) are refused; raise it for
-  very large serialized models.
+- **Frames** over `EVEDESIGN_REMOTE_MAX_FRAME_MB` (default 2048, at most 4095) are refused; raise
+  it for very large serialized models. A value set for the orchestrator is passed on to workers.
+- **Specs are code.** `class` names are imported and called, and `serialized` bytes are
+  unpickled (dill): accept both only from sources you trust.
 - **Errors** carry the remote type and message; the remote traceback is in
   `RemoteError.remote_traceback`.
 

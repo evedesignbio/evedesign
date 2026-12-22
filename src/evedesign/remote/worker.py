@@ -87,6 +87,17 @@ class Session:
     def op_ping(self) -> None:
         return None
 
+    def op_limits(self, max_frame: int) -> None:
+        """The orchestrator's frame limit, unless this worker's environment sets its own."""
+        if "EVEDESIGN_REMOTE_MAX_FRAME_MB" not in os.environ:
+            protocol.MAX_FRAME = max_frame
+
+    def op_cuda(self) -> dict:
+        """torch's CUDA facts, for `check`. Initialises CUDA: not for a session that will open a model."""
+        from .provenance import collect_cuda
+
+        return collect_cuda()
+
     def _devices(self, devices: dict | None, uses_gpu: bool) -> None:
         """Pick the offered CUDA_VISIBLE_DEVICES before anything initialises CUDA; only then
         ask torch about CUDA, which initialises it."""
@@ -125,7 +136,11 @@ class Session:
         extra = {"status_callback": status_callback} if status_callback is not None else {}
         self.instance.build(system=system, data=data, **(build_args or {}), **extra)
         # the model's record follows its build, as for a tree built by open_built
-        self.records[-1].update(citations=getattr(self.instance, "citations", None), stats=self.instance.stats())
+        from evedesign.model import BaseModel
+
+        self.records[-1].update(
+            build_args=printable(build_args or {}), citations=getattr(self.instance, "citations", None),
+            stats=self.instance.stats() if isinstance(self.instance, BaseModel) else None)
         return self.describe(with_system=False)
 
     def op_call(self, method: str, kwargs: dict) -> Any:
@@ -283,7 +298,10 @@ def _expire(lease: float) -> None:
     sys.stderr.write(f"evedesign worker: no message for {lease:g}s; the orchestrator is gone, exiting\n")
     sys.stderr.flush()
     if os.environ.get(protocol.END_CONTAINER) == "1":
-        os.kill(1, signal.SIGTERM)  # Modal: the Sandbox's init passes it on and exits, ending the Sandbox
+        try:
+            os.kill(1, signal.SIGTERM)  # Modal: the Sandbox's init passes it on and exits, ending the Sandbox
+        except OSError as exc:
+            sys.stderr.write(f"evedesign worker: could not end the container ({exc})\n")
     os._exit(0)
 
 
@@ -297,20 +315,25 @@ def serve(stdin=None, stdout=None) -> None:
     stdin = _Watched(stdin or sys.stdin.buffer, session)
     out = _Out(stdout)
 
-    stdout.write(protocol.READY)
-    stdout.flush()
+    protocol.write_all(stdout, protocol.READY)
     threading.Thread(target=_watch, args=(session,), daemon=True).start()
     while True:
         try:
             message = protocol.read_frame(stdin)
+        except protocol.FrameTooLarge as exc:  # an EOFError, but not a silent one
+            sys.stderr.write(f"evedesign worker: {exc}; exiting\n")
+            sys.stderr.flush()
+            return
         except EOFError:
             return
         if message.get("type") != "call":
             continue
         session.busy = True
-        out.reply(message, handle(session, message, out))
-        session.busy = False
-        session.touch()
+        try:
+            out.reply(message, handle(session, message, out))
+        finally:
+            session.touch()  # before busy is cleared: the watchdog must not see the pre-call time
+            session.busy = False
         if message["method"] == "close":
             return
 

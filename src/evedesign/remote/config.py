@@ -63,6 +63,7 @@ class Target:
     options: Mapping[str, Any] = field(default_factory=dict, hash=False)
     # set when resolved through a lock
     pinned: bool = False
+    locked_sha256: str | None = None  # apptainer: the hash the .sif must still have
 
     def __post_init__(self) -> None:
         if isinstance(self.gpus, str) or not isinstance(self.gpus, (list, tuple)):
@@ -74,6 +75,23 @@ class Target:
             if not gpus or not all(d.strip().isdigit() for d in gpus):
                 raise ValueError(f"target {self.name!r}: gpus must list device numbers, e.g. [0, 1]")
             object.__setattr__(self, "gpus", gpus)
+        for key in ("command", "mounts"):
+            value = getattr(self, key)
+            # a single string would be split into characters
+            if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+                raise ValueError(f"target {self.name!r}: {key} must be a list of strings, not {value!r}")
+            object.__setattr__(self, key, tuple(value))
+        for mount in self.mounts:
+            parts = mount.split(":")
+            if ("," in mount or len(parts) > 3 or not all(parts[:2])
+                    or (len(parts) == 3 and parts[2] not in ("ro", "rw"))):
+                raise ValueError(f"target {self.name!r}: mount {mount!r} is not source:dest[:ro|rw], or for "
+                                 f"apptainer also just a path (commas are not allowed)")
+        if not all(isinstance(k, str) and isinstance(v, str) for k, v in self.env):
+            raise ValueError(f"target {self.name!r}: env values must be strings (write \"1\", not 1)")
+        if self.cpus is not None and (isinstance(self.cpus, bool) or not isinstance(self.cpus, (int, float))
+                                      or not self.cpus > 0):
+            raise ValueError(f"target {self.name!r}: cpus must be a positive number, not {self.cpus!r}")
         for key in ("start_timeout", "call_timeout"):
             value = getattr(self, key)
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0):
@@ -114,7 +132,7 @@ def load_mapping(path: str | Path) -> dict[str, Any]:
     raise ValueError(f"{path}: unknown config format; use .toml, .yaml, .yml, .json or .lock")
 
 
-COMMON_FIELDS = {f.name for f in fields(Target)} - {"name", "options", "pinned"}
+COMMON_FIELDS = {f.name for f in fields(Target)} - {"name", "options", "pinned", "locked_sha256"}
 
 
 def _plain(value: Any) -> Any:
@@ -138,11 +156,13 @@ def _target(name: str, values: Mapping[str, Any]) -> Target:
                          f"allowed: {sorted(allowed)}")
     common = {k: v for k, v in values.items() if k in COMMON_FIELDS} | {"launcher": launcher.name}
     for key in ("command", "mounts"):
-        if key in common:
+        if isinstance(common.get(key), list):
             common[key] = tuple(common[key])
     if isinstance(common.get("gpus"), (list, tuple)):
         common["gpus"] = tuple(common["gpus"])
     if "env" in common:
+        if not isinstance(common["env"], Mapping):
+            raise ValueError(f"target {name!r}: env must be a mapping of names to strings")
         common["env"] = tuple(sorted(dict(common["env"]).items()))
     options = {k: _plain(v) for k, v in values.items() if k in launcher.options}
     return Target(name=name, options=options, **common)
@@ -222,7 +242,11 @@ class Infra:
         if self.lock is not None:
             if target not in self.lock:
                 raise LookupError(f"target {target!r} is not in the lock; re-run `evedesign-remote lock`")
-            resolved = replace(resolved, image=self.lock[target] or resolved.image, pinned=True)
+            image, sha256 = self.lock[target], None
+            if resolved.launcher == "apptainer":  # pinned as path@sha256:<hash of the file>
+                image, _, sha256 = image.partition("@sha256:")
+            resolved = replace(resolved, image=image or resolved.image, pinned=True,
+                               locked_sha256=sha256 or None)
         return resolved
 
     def names(self) -> list[str]:
@@ -248,7 +272,10 @@ def read_lock(lock: str | Path | Mapping[str, Any]) -> dict[str, str]:
     data = lock if isinstance(lock, Mapping) else load_mapping(lock)
     if "models" not in data:
         return {str(k): str(v) for k, v in data.items()}
-    return {
-        m["launcher"]["target"]: m["launcher"]["pinned_image"]
-        for m in data["models"] if (m.get("launcher") or {}).get("pinned_image")
-    }
+    pins = {}
+    for model in data["models"]:
+        launcher = model.get("launcher") or {}
+        image, sha256 = launcher.get("pinned_image"), launcher.get("sha256")
+        if image:  # a .sif is named by its path, so its hash is what pins it
+            pins[launcher["target"]] = f"{image}@sha256:{sha256}" if sha256 else image
+    return pins
