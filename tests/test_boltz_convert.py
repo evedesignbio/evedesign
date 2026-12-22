@@ -1,11 +1,16 @@
+import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
+import biotite.structure as struc
+from biotite.structure.io.pdbx import CIFFile, set_structure
 
 from evedesign.models.boltz.convert import (
-    _write_a3m, _write_csv, system_instance_to_yaml,
+    _write_a3m, _write_csv, system_instance_to_yaml, prediction_to_instance,
 )
+from evedesign.types import SCORE_COMPONENT_KEY
 from evedesign.sequence import Sequence, Sequences
 from evedesign.system import Entity, EntityInstance, System, SystemInstance, Protein
 
@@ -170,3 +175,101 @@ def test_write_csv_remaps_and_preserves_pairing(tmp_path):
         "0,VST",
         "-1,GST",
     ]
+
+
+# 3. Boltz-2 output -> SystemInstance (prediction_to_instance)
+
+
+def _write_prediction(record_dir: Path, rep: str, metrics: dict[str, float]) -> None:
+    """
+    Minimal stand-in for what BoltzWriter leaves behind for one record:
+    one CA-only mmCIF chain numbered from 1, plus its confidence JSON.
+    """
+    record_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(rep)
+    atoms = struc.AtomArray(n)
+    atoms.coord = np.arange(n * 3, dtype=np.float32).reshape(n, 3)
+    atoms.chain_id = np.array(["A"] * n)
+    atoms.res_id = np.arange(1, n + 1)
+    atoms.res_name = np.array(["ALA"] * n)
+    atoms.atom_name = np.array(["CA"] * n)
+    atoms.element = np.array(["C"] * n)
+
+    cif = CIFFile()
+    set_structure(cif, atoms)
+    cif.write(record_dir / "model_0.cif")
+
+    (record_dir / "confidence_model_0.json").write_text(json.dumps(metrics))
+
+
+@pytest.fixture
+def prediction(tmp_path):
+    """A one-entity system and a prediction directory holding its folded output."""
+    rep = "MAST"
+    system = System([Protein(rep=rep, id="query", first_index=1)])
+    predictions_dir = tmp_path / "predictions"
+    _write_prediction(
+        predictions_dir / "instance_0", rep,
+        {"confidence_score": 0.8, "complex_plddt": 0.9},
+    )
+    return system, predictions_dir
+
+
+def _convert(system, predictions_dir, instance):
+    return prediction_to_instance(
+        record_id="instance_0",
+        predictions_dir=predictions_dir,
+        system=system,
+        instance=instance,
+        chain_to_entity={"A": 0},
+    )
+
+
+def test_prediction_keeps_the_instance_id(prediction):
+    """The folded instance is the same design, so it carries the id it came in with."""
+    system, predictions_dir = prediction
+    instance = system.rep_to_instance()
+    instance.id = "design-7"
+
+    result = _convert(system, predictions_dir, instance)
+
+    assert result.id == "design-7"
+    assert result[0].models is not None
+
+
+def test_prediction_keeps_metadata_written_by_other_models(prediction):
+    """Keys other models wrote survive, and their score components are not dropped."""
+    system, predictions_dir = prediction
+    instance = system.rep_to_instance()
+    other_score = {
+        "index": 0, "name": "MolecularWeight", "weight": 1.0,
+        "score": 1.5, "ref_score": None,
+    }
+    instance.metadata = {
+        SCORE_COMPONENT_KEY: [other_score],
+        "sites": [{"entity": 0, "pos": 1, "length": 1, "type": "t_cell_epitope",
+                   "subtype": "allele", "score": None, "weight": None}],
+    }
+
+    result = _convert(system, predictions_dir, instance)
+
+    assert result.metadata["sites"] == instance.metadata["sites"]
+    scores = result.metadata[SCORE_COMPONENT_KEY]
+    assert other_score in scores
+    assert {entry["name"] for entry in scores} == {
+        "MolecularWeight", "confidence_score", "complex_plddt",
+    }
+    # the input instance is left as it was, metadata included
+    assert instance.metadata[SCORE_COMPONENT_KEY] == [other_score]
+
+
+def test_prediction_replaces_only_its_own_score_entries(prediction):
+    """Folding the same instance twice updates its own entries instead of duplicating them."""
+    system, predictions_dir = prediction
+    instance = system.rep_to_instance()
+
+    once = _convert(system, predictions_dir, instance)
+    twice = _convert(system, predictions_dir, once)
+
+    assert twice.metadata[SCORE_COMPONENT_KEY] == once.metadata[SCORE_COMPONENT_KEY]

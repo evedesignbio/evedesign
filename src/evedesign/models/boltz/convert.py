@@ -19,7 +19,7 @@ from evedesign.models.boltz.chains import _get_chain_ids
 from evedesign.system import EntityInstance, System, SystemInstance, StructureChainMap, Structure, BiopolymerEntity
 from evedesign.sequence import Sequence, Sequences
 from evedesign.structure import StructureFile
-from evedesign.types import Score, RepSequence
+from evedesign.types import Score, RepSequence, SCORE_COMPONENT_KEY
 
 # 1. evedesign Entity --> to Boltz-2 YAML
 
@@ -504,10 +504,17 @@ def prediction_to_instance(
     new_instance.score = score
     new_instance.confidence = confidence_val
 
-    # Merge Boltz scores into existing metadata so caller-attached
-    # keys (e.g. provenance) survive the transform.
+    # Merge Boltz scores into existing metadata so caller-attached keys
+    # survive the transform. Only entries this prediction are replaced
     if new_instance.metadata is None:
         new_instance.metadata = {}
-    new_instance.metadata["scores"] = scores_list
+
+    written = {(entry["index"], entry["name"]) for entry in scores_list}
+    kept = [
+        entry
+        for entry in new_instance.metadata.get(SCORE_COMPONENT_KEY, [])
+        if (entry.get("index"), entry.get("name")) not in written
+    ]
+    new_instance.metadata[SCORE_COMPONENT_KEY] = kept + scores_list
 
     return new_instance

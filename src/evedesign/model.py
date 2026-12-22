@@ -772,6 +772,11 @@ class Transformer(_Core):
     4. Implementation must not mutate the provided instance list (references to embeddings and structures
      can be reused for efficiency when copying, i.e. a shallow copy of SystemInstance and EntityInstance objects
      as provided by SystemInstance.copy() is sufficient)
+
+    5. Implementations return one instance per input instance, in the same order, and must retain
+     pre-existing id values
+
+    6. Implementations must not drop metadata present on the input instances written by other models
     """
     @abstractmethod
     def transform(
@@ -1101,6 +1106,7 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             self,
             returned: SystemInstance,
             given: SystemInstance,
+            id_from_given: bool,
         ) -> SystemInstance:
             """
             A new instance over the full system, from one the wrapped model returned over its
@@ -1113,6 +1119,9 @@ def system_subset_model(model_class: type[M]) -> type[M]:
                 What the wrapped model returned over the subset
             given
                 The source instance over the full system
+            id_from_given
+                If True, use id from outer layer (score, transform), otherwise use
+                the id from inner layer (generate)
 
             Returns
             -------
@@ -1130,7 +1139,7 @@ def system_subset_model(model_class: type[M]) -> type[M]:
                 score=returned.score,
                 confidence=returned.confidence,
                 metadata=given.metadata.copy() if given.metadata is not None else None,
-                id=returned.id,
+                id=given.id if id_from_given else returned.id,
             )
 
         def _map_entity(self, entity: int | None):
@@ -1222,7 +1231,7 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             )
 
             return [
-                self._widen(returned, given)
+                self._widen(returned, given, id_from_given=True)
                 for returned, given in zip(instances_filt_scored, instances, strict=True)
             ]
 
@@ -1355,7 +1364,7 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             )
 
             return [
-                self._widen(returned, given)
+                self._widen(returned, given, id_from_given=True)
                 for returned, given in zip(instances_transformed, instances, strict=True)
             ]
 
@@ -1399,7 +1408,8 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             system_instance = self.system_full.rep_to_instance(validate=False)
 
             return [
-                self._widen(design, system_instance) for design in designs
+                self._widen(design, system_instance, id_from_given=False)
+                for design in designs
             ]
 
     # remove methods which are not present on parent (eg transform) so it behaves
