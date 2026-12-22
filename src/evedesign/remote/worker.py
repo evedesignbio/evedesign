@@ -27,7 +27,7 @@ import time
 import traceback
 from typing import Any
 
-from . import protocol
+from . import codec, protocol
 from .build import instantiate_tree, printable, resolve
 from .spec import children, validate
 from .surface import PROTOCOL_VERSION, all_attribute_names, declared_surface, interfaces_of, surface_hash
@@ -119,14 +119,14 @@ class Session:
         self.collection, self.records = [], []
         root_data = data if data is not None else spec.get("data")
         self.instance = instantiate_tree(spec, system, root_data, self.collection, self.records)
-        return self.describe()
+        return self.describe(with_system=system is None)
 
     def op_build(self, system, data: Any = None, build_args: dict | None = None, status_callback=None) -> dict:
         extra = {"status_callback": status_callback} if status_callback is not None else {}
         self.instance.build(system=system, data=data, **(build_args or {}), **extra)
         # the model's record follows its build, as for a tree built by open_built
         self.records[-1].update(citations=getattr(self.instance, "citations", None), stats=self.instance.stats())
-        return self.describe()
+        return self.describe(with_system=False)
 
     def op_call(self, method: str, kwargs: dict) -> Any:
         _, methods = declared_surface(interfaces_of(self.instance))
@@ -140,7 +140,7 @@ class Session:
 
         return [dill.dumps(obj) for _, obj in self.collection]
 
-    def describe(self) -> dict:
+    def describe(self, with_system: bool = True) -> dict:
         from evedesign.model import BaseModel
 
         inst = self.instance
@@ -150,10 +150,13 @@ class Session:
                 value = getattr(inst, name)
             except Exception:  # noqa: BLE001 -- e.g. a property that needs build()
                 continue
-            if not callable(value):
+            if not callable(value) and _sendable(name, value):
                 attributes[name] = value
+        # these two record fields come from the model too
+        records = [{key: value if key not in ("citations", "stats") or _sendable(key, value) else None
+                    for key, value in record.items()} for record in self.records]
         ready = bool(getattr(inst, "ready", True)) if isinstance(inst, BaseModel) else True
-        system = getattr(inst, "system", None) if ready else None
+        system = getattr(inst, "system", None) if ready and with_system else None
         return {
             "interfaces": list(interfaces_of(inst)),
             "class_name": type(inst).__name__,
@@ -162,10 +165,20 @@ class Session:
             "attributes": attributes,
             "ready": ready,
             "system": system,
-            "models": self.records,
+            "models": records,
             "cuda_visible_devices": self.cuda_visible,
             "environment": self.cuda,
         }
+
+
+def _sendable(name: str, value: Any) -> bool:
+    """Whether the codec can send a model's value; one that cannot is left out, not fatal."""
+    try:
+        codec.dumps(value)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"evedesign worker: {name!r} left out of the model description: {exc}\n")
+        return False
 
 
 def _uses_gpu(cls) -> bool:

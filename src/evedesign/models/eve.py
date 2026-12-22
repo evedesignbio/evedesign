@@ -595,7 +595,7 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
 
         # nothing to concatenate below, so return the correctly shaped empty result
         if not seqs:
-            return np.zeros((0, self.model.encoder.z_dim))
+            return np.zeros((0, self.model.encoder.z_dim), dtype=np.float32)
 
         batch_size = self._resolve_batch_size(len(seqs))
 
@@ -657,7 +657,8 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         ]
 
         for i, inst in enumerate(instances_transformed):
-            inst[0].embedding = embeddings[i]
+            # float32: the encoder may run in another dtype (types.Embedding)
+            inst[0].embedding = embeddings[i].astype(np.float32, copy=False)
 
         return instances_transformed
 

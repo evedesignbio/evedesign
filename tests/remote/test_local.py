@@ -14,11 +14,13 @@ import pytest
 from evedesign.model import BaseModel, ConditionalMutationScorer, Generator, MutationScorer, Scorer
 from evedesign.remote import Infra, codec, open_built, open_model, reload_model, session
 from evedesign.remote.config import Target, derive_seed
-from evedesign.remote.protocol import RemoteError
+from evedesign.remote.protocol import RemoteError, SessionLost
 from evedesign.remote.surface import declared_surface, surface_hash
 from evedesign.restraints.physicochemical import MolecularWeightRestraint
 from evedesign.remote.launchers import Launcher, container_argv, gpu_flags
 from evedesign.remote.transport import Transport
+
+from evedesign.system import Protein, System
 
 from .conftest import MW, P, PI
 
@@ -1048,3 +1050,44 @@ def test_modal_sends_in_chunks_and_ends_cleanly_on_modal_errors(monkeypatch):
     calls["sandboxes"][0].terminate = lambda wait=False: (_ for _ in ()).throw(RuntimeError("not found"))
     transport._proc.stdin = real
     transport.close()                                                         # an ended Sandbox: no error
+
+
+class BornReady(MolecularWeightRestraint):
+    """Has a system from construction, and citations the codec cannot send."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.build(System([Protein(rep="MKTAYIAKQR", id="A")]))
+
+    @property
+    def citations(self):
+        return [object()]
+
+
+def test_a_system_the_caller_did_not_send_comes_back_and_bad_values_are_left_out(local):
+    with open_model(local, {"class": f"{__name__}:BornReady", "args": MW["args"]}) as m:
+        assert m.system is not None and m.ready
+        assert m.provenance["models"][0]["citations"] is None
+        with pytest.raises(AttributeError, match="could not be sent"):
+            m.citations
+
+
+def test_a_system_the_caller_sent_is_not_sent_back(local, system):
+    with open_built(local, MW, system) as m:
+        assert m._descriptor["system"] is None and m.system is system
+        blob = m.fetch_serialized()[-1]
+    with reload_model(local, blob) as m:
+        assert m.system == system
+
+
+@pytest.mark.parametrize("closed_under_the_call", [True, False])
+def test_value_error_means_a_lost_session_only_after_close(closed_under_the_call):
+    class Failing(Transport):
+        def _receive(self):
+            self._closed = closed_under_the_call
+            raise ValueError("I/O operation on closed file")
+
+    transport = Failing("failing")
+    with pytest.raises(SessionLost if closed_under_the_call else ValueError):
+        transport.request("ping")
+    assert transport._closed is closed_under_the_call

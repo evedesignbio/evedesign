@@ -530,7 +530,7 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
         for i, inst in enumerate(instances_transformed):
             inst.score = scores[i]
             inst.confidence = None
-            inst[0].embedding = embeddings_agg[i]
+            inst[0].embedding = embeddings_agg[i].astype(np.float32, copy=False)
 
         return instances_transformed
 

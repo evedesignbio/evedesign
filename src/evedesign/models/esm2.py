@@ -700,9 +700,10 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
                         seq_len = len(self.tokenizer.encode(sequences[i])) - 2
 
                         # Store the embedding (excluding the first token which is the start token)
+                        # float() to ensure float32
                         new_entity.embedding = hidden_states[
                             i, 1:seq_len+1
-                        ].cpu().numpy()
+                        ].float().cpu().numpy()
                         # Replace the entity instance in copied system instance
                         new_instance.data = [new_entity]
 

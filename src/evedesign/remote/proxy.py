@@ -75,7 +75,7 @@ class RemoteModel:
                 return functools.partial(self._forward, name, methods[name])
         raise AttributeError(
             f"{self.__dict__.get('_label', '<remote>')}: remote model does not expose {name!r}; it is "
-            f"not declared by its interfaces ({', '.join(descriptor['interfaces']) if descriptor else '?'})"
+            f"not declared by its interfaces, or could not be sent (see the worker's log) ({', '.join(descriptor['interfaces']) if descriptor else '?'})"
         )
 
     def _forward(self, name: str, signature, *args: Any, **kwargs: Any) -> Any:
