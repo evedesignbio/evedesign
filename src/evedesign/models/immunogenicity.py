@@ -150,6 +150,14 @@ class MHCIIPresentationPredictor(
                 "Allele names became non-unique after normalization"
             )
 
+        if not peptide_lengths or any(length < MHCII_EPITOPE_CORE_LENGTH for length in peptide_lengths):
+            raise ValueError(
+                f"peptide_lengths must be a non-empty sequence of integers >= {MHCII_EPITOPE_CORE_LENGTH}"
+            )
+
+        if truncate_rank is not None and truncate_rank <= 0:
+            raise ValueError("truncate_rank must be positive or None")
+
         self.peptide_lengths = peptide_lengths
         self.binary = binary
         self.truncate_rank = truncate_rank
@@ -434,15 +442,13 @@ class MHCIIPresentationPredictor(
         # copy() only shallow-copies metadata, so "sites" is still the caller's list object
         for inst, new_sites in zip(scored_instances, metadata):
             existing: list[Site] = (inst.metadata or {}).get("sites") or []
-            sites = [
-                site for site in existing if site.get("model") != self.name
-            ] + (new_sites or [])
+            kept = [site for site in existing if site.get("model") != self.name]
 
-            if not sites:
+            if not new_sites and len(kept) == len(existing):
                 continue
 
-            meta: Metadata = inst.metadata if inst.metadata is not None else {}
-            meta["sites"] = sites
+            meta: Metadata = dict(inst.metadata) if inst.metadata is not None else {}
+            meta["sites"] = [*kept, *(new_sites or [])]
             inst.metadata = meta
 
         status_done(status_callback, "Finished scoring")
@@ -612,6 +618,9 @@ class NetMHCIIpan(MHCIIPresentationPredictor):
             raise ValueError(
                 f"Invalid prediction_mode: {prediction_mode} (must be 'EL' or 'BA')"
             )
+
+        if max_alleles_per_run < 1:
+            raise ValueError("max_alleles_per_run must be at least 1")
 
         self.prediction_mode: PredictionMode = prediction_mode
         self.max_alleles_per_run = max_alleles_per_run

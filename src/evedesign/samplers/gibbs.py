@@ -260,8 +260,8 @@ class GibbsSampler(Generator):
                     f"Invalid entity selection {entities}, available entities are {list(entities_to_type)}"
                 )
         else:
-            # otherwise, use all entities
-            entities = sorted(entities_to_type)
+            # otherwise, default to all biopolymer entities (non-biopolymers like Ligands have no sequence to sample)
+            entities = [idx for idx, _ in self._system.biopolymers()]
 
         # verify all designed entities have an existing representation (so we can assume length)
         for entity in entities:
@@ -589,6 +589,12 @@ class GibbsSampler(Generator):
         temperature: float = 1.0,
         status_callback: StatusCallback | None = None,
     ) -> list[SystemInstance]:
+        if num_designs < 1:
+            raise ValueError("num_designs must be at least 1")
+
+        if temperature <= 0:
+            raise ValueError("temperature must be positive")
+
         # verify/update entity selection and extract positions to design
         entities, alphabet, pos_to_design = self._design_params(
             entities, fixed_pos
@@ -663,6 +669,11 @@ class GibbsSampler(Generator):
                     )
                 else:
                     step_temp = temperature
+
+                if step_temp <= 0:
+                    raise ValueError(
+                        f"Sampling temperature must be positive (got {step_temp} at sweep={sweep}, step={step})"
+                    )
 
                 # extract entity and position to sample for each chain in current step as flat arrays
                 step_ent = order[_ENTITY][:, step]

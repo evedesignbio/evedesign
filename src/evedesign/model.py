@@ -454,6 +454,11 @@ class ConditionalMutationScorer(_Core, ABC):
         # validate instance sequences with specific requirements for this class
         self._validate_instances(instances)
 
+        if len(instances) == 0:
+            raise ValueError(
+                "Sequences for instances, entities and positions must be non-empty"
+            )
+
         # validate entity / position per instance as we cannot assume fixed length here
         for instance, entity, pos in zip(instances, entities, positions):
             if not isinstance(self.system[entity], BiopolymerEntity):
@@ -485,7 +490,10 @@ class ConditionalMutationScorer(_Core, ABC):
             mutants = [
                 [
                     Mutation(
-                        entity=entity, pos=position, ref=cur_ref, to=to
+                        entity=entity,
+                        pos=position,
+                        ref=("" if to != to.upper() else cur_ref),
+                        to=to,
                     )
                 ] for to in alphabet
             ]

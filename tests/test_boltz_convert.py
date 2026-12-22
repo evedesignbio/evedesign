@@ -109,8 +109,9 @@ def test_msa_file_is_written_per_instance(tmp_path):
 
 
 def test_write_csv_real_mmseqs_pair_keys(tmp_path):
-    # Thomas's producer emits "pair-0", "pair-1", ... in order. First-appearance
-    # mapping must reproduce the old strip-"pair-" behavior: taxonomy_ids 0, 1.
+    # Query occupies key=0; paired hits are numbered from 1 by first appearance
+    # so they never collide with the query row in Boltz-2's construct_paired_msa
+    # (matching Boltz's own compute_msa output).
     hits = [
         Sequence("MAST", id="p0", key="pair-0"),
         Sequence("VAST", id="p1", key="pair-1"),
@@ -124,8 +125,8 @@ def test_write_csv_real_mmseqs_pair_keys(tmp_path):
     assert rows == [
         "key,sequence",
         "0,MAST",      # query first
-        "0,MAST",      # hit p0: pair-0 -> taxid 0
-        "1,VAST",      # hit p1: pair-1 -> taxid 1
+        "1,MAST",      # hit p0: pair-0 -> taxid 1
+        "2,VAST",      # hit p1: pair-1 -> taxid 2
         "-1,GAST",     # unpaired -> -1
     ]
 
@@ -153,8 +154,8 @@ def test_write_csv_is_key_format_agnostic(tmp_path):
     assert a1_tax == a2_tax                       # shared key -> shared taxid
     assert b1_tax != a1_tax                        # distinct key -> distinct taxid
     assert rows[5] == "-1,KAST"                   # unpaired -> -1
-    # taxonomy_ids are stable integers by first appearance
-    assert {a1_tax, b1_tax} == {"0", "1"}
+    # taxonomy_ids are stable 1-based integers by first appearance (0 reserved for query)
+    assert {a1_tax, b1_tax} == {"1", "2"}
 
 
 def test_write_csv_remaps_and_preserves_pairing(tmp_path):
@@ -171,9 +172,67 @@ def test_write_csv_remaps_and_preserves_pairing(tmp_path):
     assert rows == [
         "key,sequence",
         "0,MST",
-        "0,MST",
-        "0,VST",
+        "1,MST",
+        "1,VST",
         "-1,GST",
+    ]
+
+
+def test_write_csv_shared_taxids_across_chains_with_staggered_keys(tmp_path):
+    # Multi-chain system with query-leading paired MSAs (as produced by
+    # add_sequences_mmseqs2) where chain B is missing an intermediate pair key:
+    # shared key_to_taxid keeps matching keys aligned across chains, and
+    # 1-based taxids prevent the first non-query hit from colliding with key=0.
+    entity_a = Protein(
+        rep="MAST",
+        id="A",
+        first_index=1,
+        sequences=Sequences(
+            seqs=[
+                Sequence("MAST", id="q", key="pair-0"),
+                Sequence("VAST", id="p1", key="pair-1"),
+                Sequence("GAST", id="p2", key="pair-2"),
+            ],
+            aligned=True,
+            format="a3m",
+            query="MAST",
+        ),
+    )
+    entity_b = Protein(
+        rep="KLMN",
+        id="B",
+        first_index=1,
+        sequences=Sequences(
+            seqs=[
+                Sequence("KLMN", id="q", key="pair-0"),
+                Sequence("RLMN", id="p2", key="pair-2"),  # pair-1 absent in chain B
+            ],
+            aligned=True,
+            format="a3m",
+            query="KLMN",
+        ),
+    )
+    system = System([entity_a, entity_b])
+    yaml_path = tmp_path / "complex.yaml"
+    system_instance_to_yaml(
+        system,
+        SystemInstance([EntityInstance(rep="MAST"), EntityInstance(rep="KLMN")]),
+        yaml_path,
+    )
+    entries = yaml.safe_load(yaml_path.read_text())["sequences"]
+    rows_a = Path(entries[0]["protein"]["msa"]).read_text().splitlines()
+    rows_b = Path(entries[1]["protein"]["msa"]).read_text().splitlines()
+
+    assert rows_a == [
+        "key,sequence",
+        "0,MAST",
+        "1,VAST",
+        "2,GAST",
+    ]
+    assert rows_b == [
+        "key,sequence",
+        "0,KLMN",
+        "2,RLMN",
     ]
 
 

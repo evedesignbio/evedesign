@@ -449,6 +449,11 @@ class EVcouplings(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer):
                 "Sequences for instances, entities and positions must all have same length"
             )
 
+        if len(instances) == 0:
+            raise ValueError(
+                "Sequences for instances, entities and positions must be non-empty"
+            )
+
         self._validate_instances(instances)
 
         # validate entity/position per instance (entity must be 0, position must be modelled)

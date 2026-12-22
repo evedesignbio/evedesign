@@ -3,6 +3,7 @@
 
 MASK = "*"
 GAP = "-"
+GAP_INSERT = "."
 
 AA_TO_INDEX = {
     "A": 0,
@@ -114,4 +115,20 @@ AA3_to_AA1 = {
     },
     "MSE": "M",
     "SEC": "C",
+}
+
+NUC3_TO_NUC1 = {
+    "DA": "A",
+    "DC": "C",
+    "DG": "G",
+    "DT": "T",
+    "A": "A",
+    "C": "C",
+    "G": "G",
+    "U": "U",
+}
+
+RES3_TO_RES1 = {
+    **AA3_to_AA1,
+    **NUC3_TO_NUC1,
 }

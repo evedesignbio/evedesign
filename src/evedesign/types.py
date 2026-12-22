@@ -9,7 +9,7 @@ BondType = Literal["covalent", "hydrogen", "vdw", "ionic"]
 SecondaryStructureType = Literal["H", "E", "C"]  # helix, sheet, coil
 SymmetryType = Literal["C", "D", "T", "O", "I"]
 DeviceType = Literal["cpu", "cuda", "mps"]
-BatchSize = int | Literal["auto"] | None
+BatchSize = int
 SiteType = Literal["t_cell_epitope", "liability_motif"]
 
 
