@@ -86,7 +86,7 @@ class Transport:
                 reply = self._receive_within(deadline, label, timeout)
         except TimeoutError:
             raise
-        except (EOFError, BrokenPipeError, OSError) as exc:
+        except (EOFError, BrokenPipeError, OSError, ValueError) as exc:
             self._closed = True
             raise protocol.SessionLost(f"{self.description}: worker went away ({exc})") from exc
         if reply.get("id") != msg_id:
