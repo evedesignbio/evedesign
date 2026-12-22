@@ -210,8 +210,8 @@ class SupervisedPredictorOnEmbeddingsScores(SupervisedBaseModel, Scorer, Mutatio
             entity for entity in system if entity.type in BioPolymers
         ]
 
-        if len(biopolymer_entities) == 0:
-            return False, "Can only handle systems with at least one biopolymer entity"
+        if len(biopolymer_entities) != len(system):
+            return False, "Can only handle systems consisting of biopolymer entities"
 
         if data is None:
             return False, "Labelled instance must be supplied for building model"
