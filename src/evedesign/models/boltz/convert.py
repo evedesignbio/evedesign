@@ -8,13 +8,15 @@ NOTE: Template conditioning (Entity.structures → YAML templates)
 is not yet implemented. Structures are ignored with a warning.
 """
 
+import re
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 import json
 from loguru import logger
 
+from evedesign.constants import GAP
 from evedesign.models.boltz.chains import _get_chain_ids
 from evedesign.system import EntityInstance, System, SystemInstance, StructureChainMap, Structure, BiopolymerEntity
 from evedesign.sequence import Sequence, Sequences
@@ -165,6 +167,7 @@ def _write_csv(
     entity_instance: EntityInstance,
     output_path: Path,
     old_query: str | RepSequence | None = None,
+    key_to_taxid: dict[Any, int] | None = None,
 ) -> Path | None:
     """
     Write a Boltz-2 compatible CSV MSA file preserving
@@ -174,7 +177,7 @@ def _write_csv(
     - Header: key,sequence
     - Query sequence first with key=0
     - Paired sequences: each distinct key value maps to a
-      stable integer taxonomy_id
+      stable integer taxonomy_id (>= 1, shared across chains)
     - Unpaired sequences with key=None (written as -1 in CSV)
 
     This format is required for paired MSAs in multi-chain
@@ -216,12 +219,14 @@ def _write_csv(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     rows = ["key,sequence"]
     rows.append(f"0,{query_line}")
-    key_to_taxid: dict = {}
+    if key_to_taxid is None:
+        key_to_taxid = {}
     for seq in hits:
-        if seq.key is not None and seq.key not in key_to_taxid:
-            key_to_taxid[seq.key] = len(key_to_taxid)
-    for seq in hits:
-        taxid = key_to_taxid[seq.key] if seq.key is not None else -1
+        if seq.key is None:
+            taxid = -1
+        else:
+            # Start at 1 so paired hits never collide with the query row's key=0
+            taxid = key_to_taxid.setdefault(seq.key, len(key_to_taxid) + 1)
         rows.append(f"{taxid},{seq.seq}")
     output_path.write_text("\n".join(rows) + "\n")
     return output_path
@@ -233,6 +238,7 @@ def _resolve_msa_field(
     chain_id: str,
     yaml_path: Path,
     use_msa: bool,
+    key_to_taxid: dict[Any, int] | None = None,
 ) -> str | None:
     """
     Decide the msa field value for a single entity in the Boltz-2 YAML.
@@ -265,6 +271,7 @@ def _resolve_msa_field(
                 entity, entity_instance,
                 yaml_path.parent / "msa" / f"{record_id}_{chain_id}.csv",
                 old_query=base_query,
+                key_to_taxid=key_to_taxid,
             )
         else:
             msa_path = _write_a3m(
@@ -317,18 +324,22 @@ def system_instance_to_yaml(
     chain_ids = _get_chain_ids(system)
     pointer = 0
     sequences = []
+    # Shared across all chains so identical Sequence.key values map to the
+    # same integer taxonomy_id even when chains carry different key subsets.
+    shared_key_to_taxid: dict[Any, int] = {}
 
     for entity, entity_instance in zip(system, instance):
         copies = entity.copies if entity.copies is not None else 1
         first_chain = chain_ids[pointer]
         id_field = first_chain if copies == 1 else chain_ids[pointer:pointer + copies]
 
-        seq = "".join(entity_instance.rep)
+        seq = EntityInstance.normalize_rep_str("".join(entity_instance.rep))
 
         assert isinstance(entity, BiopolymerEntity)
         msa = _resolve_msa_field(
             entity, entity_instance, first_chain, output_path,
             use_msa=use_msa,
+            key_to_taxid=shared_key_to_taxid,
         )
 
         entry: dict = {"id": id_field, "sequence": seq}
@@ -345,6 +356,12 @@ def system_instance_to_yaml(
         yaml.dump(data, f, default_flow_style=False, sort_keys=False)
 
     return output_path
+
+
+def _model_rank_sort_key(path: Path) -> tuple[int, str]:
+    """Sort Boltz-2 output files numerically by trailing ``model_<N>`` index."""
+    match = re.search(r"(?:^|_)model_(\d+)$", path.stem)
+    return (int(match.group(1)) if match else 10**9, path.name)
 
 
 def prediction_to_instance(
@@ -384,8 +401,10 @@ def prediction_to_instance(
             f"'{record_id}' in {predictions_dir}"
         )
 
-    cif_files = sorted(record_dir.glob("*.cif"))
-    json_files = sorted(record_dir.glob("confidence_*.json"))
+    cif_files = sorted(record_dir.glob("*.cif"), key=_model_rank_sort_key)
+    json_files = sorted(
+        record_dir.glob("confidence_*.json"), key=_model_rank_sort_key
+    )
 
     if not cif_files:
         raise ValueError(
@@ -455,11 +474,28 @@ def prediction_to_instance(
 
             chain_structure = full_structure.get_chain(chain_id)
 
-            n = len(entity.rep)
-            mapping = {
-                i: i + entity.first_index - 1
-                for i in range(1, n + 1)
-            }
+            entity_instance = instance[entity_idx]
+            if entity_instance.rep is not None:
+                # Map Boltz's 1-based normalized residues back onto the
+                # instance's non-gap positions (handles insertions & deletions).
+                target_positions = [
+                    pos
+                    for pos, symbol in enumerate(
+                        entity_instance.rep, start=entity.first_index
+                    )
+                    if str(symbol) != GAP
+                ]
+                mapping = {
+                    i: pos for i, pos in enumerate(target_positions, start=1)
+                }
+            else:
+                mapping = {
+                    int(res_id): pos
+                    for pos, res_id in enumerate(
+                        chain_structure.res_df()["res_id"],
+                        start=entity.first_index,
+                    )
+                }
             remapped = chain_structure.remap(mapping)
 
             if entity_idx not in entity_chains:

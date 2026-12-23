@@ -952,14 +952,14 @@ class EntityInstance:
         self.models = models
 
     def __setattr__(self, name: str, value: Any) -> None:
-        # embeddings are float32 (types.Embedding), checked on every assignment: in __init__
-        # and where models set them later
-        if name == "embedding" and value is not None and not (
-            isinstance(value, np.ndarray) and value.dtype == np.float32
-        ):
-            raise TypeError(
-                f"embedding must be a float32 numpy array, got {getattr(value, 'dtype', type(value).__name__)}"
-            )
+        # embeddings are stored as float32 (types.Embedding), checked/coerced on every
+        # assignment: in __init__ and where models set them later
+        if name == "embedding" and value is not None:
+            if not (isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.floating)):
+                raise TypeError(
+                    f"embedding must be a floating-point numpy array, got {getattr(value, 'dtype', type(value).__name__)}"
+                )
+            value = value.astype(np.float32, copy=False)
         super().__setattr__(name, value)
 
     def __repr__(self):

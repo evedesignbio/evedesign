@@ -34,6 +34,7 @@ from evedesign.system import (
     SystemInstance, BiopolymerEntity,
 )
 from evedesign.types import EntityPosList
+from evedesign.utils import ensure_sequence
 
 # INPUT: evedesign System -> BoltzGen design YAML
 
@@ -596,22 +597,57 @@ def _emit_context_entity(
     structure_path.parent.mkdir(parents=True, exist_ok=True)
 
     first_key = next(iter(entity.structures))
-    model = entity.structures[first_key]
-    if isinstance(model, list):
-        model = model[0]
-    model.to_file(str(structure_path), format="pdb")
+    raw_chains = ensure_sequence(entity.structures[first_key])
+    for chain in raw_chains:
+        if len(chain.chains()) != 1:
+            raise ValueError(
+                f"Entity '{entity.id}': expected single-chain Structure in "
+                f"structure '{first_key}', got {len(chain.chains())} chain(s) ({chain.chains()})."
+            )
 
-    # Build the file entry for the chain at entity_idx.
-    chain_id = chain_ids[pointer]
+    if len(raw_chains) < copies:
+        raise ValueError(
+            f"Entity '{entity.id}' specifies copies={copies} but structure "
+            f"'{first_key}' only has {len(raw_chains)} chain(s)."
+        )
+    if len(raw_chains) > copies:
+        logger.warning(
+            f"Entity '{entity.id}' specifies copies={copies} but structure "
+            f"'{first_key}' has {len(raw_chains)} chain(s); using the first {copies}."
+        )
+
+    assigned_chain_ids = chain_ids[pointer:pointer + copies]
+    multi_char_ids = [cid for cid in assigned_chain_ids if len(cid) > 1]
+    if multi_char_ids:
+        raise ValueError(
+            f"Entity '{entity.id}' was assigned multi-character chain ID(s) "
+            f"{multi_char_ids}, which cannot be written to legacy PDB format "
+            "(legacy PDB only supports single-character chain IDs)."
+        )
+    renamed_chains: list[Structure] = []
+    for chain, cid in zip(raw_chains[:copies], assigned_chain_ids):
+        chain_copy = chain.copy()
+        chain_copy.atom_array.chain_id[:] = cid
+        renamed_chains.append(chain_copy)
+
+    out_structure = (
+        renamed_chains[0]
+        if len(renamed_chains) == 1
+        else Structure.concat(renamed_chains)
+    )
+    out_structure.to_file(str(structure_path), format="pdb")
+
+    # Build the file entry for all copies at entity_idx.
     file_entry: dict = {
         "path": str(structure_path.resolve()),
-        "include": [{"chain": {"id": chain_id}}],
+        "include": [{"chain": {"id": cid}} for cid in assigned_chain_ids],
     }
 
     binding_spec = _binding_types_spec(entity)
     if binding_spec is not None:
         file_entry["binding_types"] = [
-            {"chain": {"id": chain_id, **binding_spec}}
+            {"chain": {"id": cid, **binding_spec}}
+            for cid in assigned_chain_ids
         ]
 
     entry = {"file": file_entry}
@@ -949,23 +985,21 @@ def _parse_single_design(
 
     if metrics_row is not None:
         instance.metadata["boltzgen_metrics"] = metrics_row
-        # Use iptm as primary score, fall back through
-        # ptm and complex_plddt
-        score_val = (
-            metrics_row.get("iptm")
-            or metrics_row.get("ptm")
-            or metrics_row.get("complex_plddt")
-        )
-        if score_val is not None:
-            try:
-                instance.score = float(score_val)
-            except (ValueError, TypeError):
-                pass
+        # Use iptm as primary score, fall back through ptm and complex_plddt.
+        # Check None/NaN explicitly so valid 0.0 is preserved and NaN falls through.
+        for metric_key in ("iptm", "ptm", "complex_plddt"):
+            val = metrics_row.get(metric_key)
+            if val is not None and not pd.isna(val):
+                try:
+                    instance.score = float(val)
+                    break
+                except (ValueError, TypeError):
+                    continue
 
         # Confidence: matches BoltzFold's default of
         # complex_plddt for cross-model consistency
         confidence_val = metrics_row.get("complex_plddt")
-        if confidence_val is not None:
+        if confidence_val is not None and not pd.isna(confidence_val):
             try:
                 instance.confidence = float(confidence_val)
             except (ValueError, TypeError):
