@@ -16,9 +16,10 @@ from evedesign.model import (
     MutationScorer,
     ConditionalMutationScorer,
     assign_scores_to_instances,
+    assign_sites_to_instances,
 )
 from evedesign.system import System, SystemInstance
-from evedesign.types import StatusCallback, Site, Metadata
+from evedesign.types import StatusCallback, Site
 from evedesign.utils import status_start, status_done, available_cpus
 
 MHCII_EPITOPE_CORE_LENGTH = 9
@@ -436,20 +437,14 @@ class MHCIIPresentationPredictor(
             # sum over entire entity for aggregated score
             scores[instance_idx] = sum(pos_to_burden.values())
 
-        # first assign scores, this creates a shallow copy of instances
+        # assign scores and replace prior sites from this predictor without mutating caller metadata
         scored_instances = assign_scores_to_instances(instances, scores)
-
-        # copy() only shallow-copies metadata, so "sites" is still the caller's list object
-        for inst, new_sites in zip(scored_instances, metadata):
-            existing: list[Site] = (inst.metadata or {}).get("sites") or []
-            kept = [site for site in existing if site.get("model") != self.name]
-
-            if not new_sites and len(kept) == len(existing):
-                continue
-
-            meta: Metadata = dict(inst.metadata) if inst.metadata is not None else {}
-            meta["sites"] = [*kept, *(new_sites or [])]
-            inst.metadata = meta
+        scored_instances = assign_sites_to_instances(
+            scored_instances,
+            metadata,
+            model_name=self.name,
+            site_type="t_cell_epitope",
+        )
 
         status_done(status_callback, "Finished scoring")
 

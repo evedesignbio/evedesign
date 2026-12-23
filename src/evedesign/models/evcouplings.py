@@ -372,12 +372,7 @@ class EVcouplings(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer):
         if entity is not None and entity != 0:
             raise ValueError("EVcouplings only models entity 0")
 
-        if positions is not None:
-            if entity is None:
-                raise ValueError(
-                    "Parameter entity must be explicitly specified if using parameter positions"
-                )
-            self.valid_positions(positions, instance, entity, raise_invalid=True)
+        self._validate_scan_positions(instance, entity, positions)
 
         status_start(status_callback, "Computing single mutation scan")
 
@@ -444,15 +439,7 @@ class EVcouplings(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer):
         """
         self.ready_or_raise()
 
-        if not len(instances) == len(entities) == len(positions):
-            raise ValueError(
-                "Sequences for instances, entities and positions must all have same length"
-            )
-
-        if len(instances) == 0:
-            raise ValueError(
-                "Sequences for instances, entities and positions must be non-empty"
-            )
+        self._validate_conditional_inputs(instances, entities, positions)
 
         self._validate_instances(instances)
 

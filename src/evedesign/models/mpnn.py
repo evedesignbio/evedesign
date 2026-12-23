@@ -1,5 +1,6 @@
 from io import StringIO
 import os
+import string
 from tempfile import NamedTemporaryFile
 from typing import Sequence, Self, Literal
 import urllib.request
@@ -85,15 +86,22 @@ def download_checkpoint(model_name: str, save_dir: str) -> str:
     # Construct file path
     checkpoint_path = os.path.join(save_dir, f"{model_name}.pt")
 
-    # Download if not already present
+    # Download if not already present (write atomically so partial files are never cached)
     if not os.path.exists(checkpoint_path):
         url = MODEL_URLS[model_name]
         logger.info(f"Downloading {model_name} from {url}...")
+        with NamedTemporaryFile(dir=save_dir, prefix=f".{model_name}.", suffix=".tmp", delete=False) as tf:
+            tmp_path = tf.name
         try:
-            urllib.request.urlretrieve(url, checkpoint_path)
+            urllib.request.urlretrieve(url, tmp_path)
+            os.replace(tmp_path, checkpoint_path)
             logger.info(f"Successfully downloaded to {checkpoint_path}")
-        except Exception as e:
-            raise RuntimeError(f"Failed to download {model_name}: {str(e)}")
+        except BaseException as e:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            if isinstance(e, Exception):
+                raise RuntimeError(f"Failed to download {model_name}: {str(e)}") from e
+            raise
     else:
         logger.info(f"Using cached checkpoint at {checkpoint_path}")
 
@@ -173,6 +181,9 @@ class LigandMPNN(BaseModel, Scorer, Generator, MutationScorer, ConditionalMutati
                 "MPNN dependencies could not be imported. Are they installed already?"
             )
 
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
         self.model_name = model_name
         self.device = device
         self.batch_size = batch_size
@@ -243,7 +254,11 @@ class LigandMPNN(BaseModel, Scorer, Generator, MutationScorer, ConditionalMutati
                 f"Checkpoint not found: {self.checkpoint_path}"
             )
 
-        checkpoint = torch.load(self.checkpoint_path, map_location=self.device)
+        checkpoint = torch.load(
+            self.checkpoint_path,
+            map_location=self.device,
+            weights_only=False,
+        )
 
         # Extract model parameters
         if self.model_type == "ligand_mpnn":
@@ -315,6 +330,14 @@ class LigandMPNN(BaseModel, Scorer, Generator, MutationScorer, ConditionalMutati
                 parse_atoms_with_zero_occupancy=False,
             )
 
+        # Guard against residue-index drift if parse_PDB dropped zero-occupancy or non-standard residues
+        parsed_len = int(protein_dict["S"].shape[0])
+        if parsed_len != len(self._pdb_to_entity_mapping):
+            raise ValueError(
+                f"PDB residue count mismatch between Structure.res_df() ({len(self._pdb_to_entity_mapping)}) "
+                f"and LigandMPNN parse_PDB() ({parsed_len}); check for zero-occupancy or non-standard residues."
+            )
+
         # Tie positions on homomultimer chains with equal weights
         self._symmetry_residues = [
             pdb_pos_list for pdb_pos_list in self._entity_pos_to_pdb_mapping.values() if len(pdb_pos_list) > 1
@@ -377,16 +400,17 @@ class LigandMPNN(BaseModel, Scorer, Generator, MutationScorer, ConditionalMutati
         entity_to_pdb_chains = {i: [] for i in range(len(system))}
         pdb_to_entity_mapping = {}
 
-        # Use single letter chain IDs: A, B, C, ..., Z, AA, AB, etc.
+        # Legacy PDB column 22 supports single-character chain IDs (A-Z, a-z, 0-9 -> 62 chains)
+        pdb_chain_ids = string.ascii_uppercase + string.ascii_lowercase + string.digits
+
         def get_chain_id(chain_num: int) -> str:
-            """Generate chain ID: A-Z, then AA, AB, AC, ..."""
-            if chain_num < 26:
-                return chr(65 + chain_num)  # A-Z
-            else:
-                # AA, AB, AC, ...
-                first = chr(65 + (chain_num - 26) // 26)
-                second = chr(65 + (chain_num - 26) % 26)
-                return first + second
+            """Generate single-character PDB chain ID (A-Z, a-z, 0-9)."""
+            if chain_num >= len(pdb_chain_ids):
+                raise ValueError(
+                    f"Legacy PDB format supports at most {len(pdb_chain_ids)} single-character "
+                    "alphanumeric chain IDs (A-Z, a-z, 0-9) for LigandMPNN"
+                )
+            return pdb_chain_ids[chain_num]
 
         chain_counter = 0
         current_pdb_pos = 0
@@ -546,9 +570,10 @@ class LigandMPNN(BaseModel, Scorer, Generator, MutationScorer, ConditionalMutati
         # create SystemInstance objects
         system_instances = []
         for design_idx in range(num_designs):
-            # create entity instances based on rep of system entity first;
+            # create entity instances based on rep of system entity first (skip validation
+            # since entity.rep may contain MASK characters at positions MPNN is filling);
             # this will pass through any positions not designed by MPNN as-is
-            system_instance = self.system.rep_to_instance()
+            system_instance = self.system.rep_to_instance(validate=False)
 
             # update entity instances based on sequence from MPNN
             for pdb_pos, (entity_idx, entity_pos) in self._pdb_to_entity_mapping.items():
@@ -560,11 +585,11 @@ class LigandMPNN(BaseModel, Scorer, Generator, MutationScorer, ConditionalMutati
 
             system_instances.append(system_instance)
 
-        # score the generated instances
+        # score the generated instances (also validates filled instances)
         scored_instances = self.score(system_instances, status_callback=status_callback)
 
-        # try to score target sequence as well
-        target_instance = self._system.rep_to_instance()
+        # try to score target sequence as well (may contain MASK -> validate=False)
+        target_instance = self._system.rep_to_instance(validate=False)
         if self._validate_instances([target_instance], raise_invalid=False):
             target_score = self.score([target_instance])[0].score
         else:

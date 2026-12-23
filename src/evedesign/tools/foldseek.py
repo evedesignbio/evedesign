@@ -120,11 +120,15 @@ def foldseek_search_sequence(
     host_url: str = "https://search.foldseek.com",
     predict_host_url: str = "https://3di.foldseek.com",
     user_agent: str | None = None,
+    max_poll_time: float | None = None,
 ):
     """
     Submit a single AA sequence to Foldseek and return brief hits without full C-alpha coords.
     Use foldseek_fetch_full_hit to retrieve full hit data including C-alpha coordinates.
     """
+    if max_poll_time is not None and max_poll_time <= 0:
+        raise ValueError("max_poll_time must be positive or None")
+
     if user_agent is None:
         user_agent = "evedesign/" + __version__
 
@@ -137,8 +141,20 @@ def foldseek_search_sequence(
         headers=headers,
     )
 
+    deadline = (
+        time.monotonic() + max_poll_time
+        if max_poll_time is not None else None
+    )
+
+    def _check_deadline(stage: str, status_val: str | None) -> None:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError(
+                f"Foldseek API timed out after {max_poll_time}s during {stage} (last status={status_val})"
+            )
+
     out = _foldseek_submit(query_text, databases, mode, host_url, headers)
     while out.get("status") in ["UNKNOWN", "RATELIMIT"]:
+        _check_deadline("submission", out.get("status"))
         sleep_time = 5 + random.randint(0, 5)
         logger.error(f"Sleeping for {sleep_time}s. Reason: {out['status']}")
         time.sleep(sleep_time)
@@ -161,6 +177,7 @@ def foldseek_search_sequence(
 
     out = {"status": "UNKNOWN"}
     while out.get("status") in ["UNKNOWN", "RUNNING", "PENDING", "RATELIMIT"]:
+        _check_deadline("polling", out.get("status"))
         t = 5 + random.randint(0, 5)
         logger.error(f"Sleeping for {t}s. Reason: {out['status']}")
         time.sleep(t)
@@ -677,7 +694,7 @@ def correct_score_for_spaghetti(hit: FoldSeekHit) -> FoldSeekHit:
             db_idx += 1
 
     # rescale score
-    score_adj = hit["score"] * (good_pairs / aligned_pairs)
+    score_adj = hit["score"] * (good_pairs / aligned_pairs) if aligned_pairs > 0 else 0.0
 
     # linter does not like unpacking here so do it old-fashioned way
     hit = hit.copy()
@@ -694,6 +711,7 @@ def find_structures_foldseek(
     host_url: str = "https://search.foldseek.com",
     predict_host_url: str = "https://3di.foldseek.com",
     user_agent: str | None = None,
+    max_poll_time: float | None = None,
 ) -> dict[int, list[FoldSeekHit]]:
     """
     Find related 3D structures for all protein entities in system
@@ -725,6 +743,9 @@ def find_structures_foldseek(
         3Di prediction server URL
     user_agent
         User agent to send to servers for diagnostic purposes
+    max_poll_time
+        Maximum time in seconds to poll the FoldSeek server per entity before
+        raising TimeoutError. If None, poll indefinitely.
 
     Returns
     -------
@@ -752,6 +773,7 @@ def find_structures_foldseek(
             host_url=host_url,
             predict_host_url=predict_host_url,
             user_agent=user_agent,
+            max_poll_time=max_poll_time,
         )
 
         if correct_spaghetti:
@@ -829,6 +851,8 @@ def filter_structures_foldseek(
     Filtered hits
     """
     if use_pairing:
+        if not entity_to_hits:
+            return {}
         # note that we keep full tuple from _extract_structure_id to include assembly ID for intersection
         shared_ids = set.intersection(*[
             set(_extract_structure_id(hit["target"]) for hit in hits)
@@ -900,6 +924,15 @@ def add_structures_foldseek(
     """
     system = system.copy()
 
+    # Detect PDB IDs that appear with multiple distinct assemblies across all entities
+    # so paired entities keep identical structure keys without overwriting each other.
+    assemblies_by_id: dict[str, set[str]] = {}
+    for hits in entity_to_hits.values():
+        for hit in hits:
+            structure_id, assembly_id, db_type = _extract_structure_id(hit["target"])
+            if db_type == "pdb":
+                assemblies_by_id.setdefault(structure_id, set()).add(assembly_id)
+
     for entity_idx, hits in entity_to_hits.items():
         if system[entity_idx].structures is None:
             system[entity_idx].structures = {}
@@ -934,7 +967,11 @@ def add_structures_foldseek(
                 hit, s, first_index=system.biopolymer(entity_idx).first_index
             )
 
-            # attach chain(s) to system
-            system[entity_idx].structures[structure_id] = s_mapped
+            # attach chain(s) to system, disambiguating key when multiple assemblies share a PDB ID
+            if db_type == "pdb" and len(assemblies_by_id.get(structure_id, set())) > 1:
+                structure_key = f"{structure_id}_assembly{assembly_id}"
+            else:
+                structure_key = structure_id
+            system[entity_idx].structures[structure_key] = s_mapped
 
     return system

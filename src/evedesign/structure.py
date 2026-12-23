@@ -14,7 +14,7 @@ import biotite.structure.io.pdb as pdb
 import biotite.structure.io.pdbx as pdbx
 import biotite.database.rcsb as rcsb
 from biotite.structure import AtomArray
-from evedesign.constants import RESIDUE_MAX_SASA, AA3_to_AA1
+from evedesign.constants import RESIDUE_MAX_SASA, RES3_TO_RES1
 from evedesign.utils import map_array
 
 # allow to receive single chain, or map from identifier to single chain or list of chains
@@ -91,7 +91,6 @@ class Structure:
         if self._res_df is None:
             _res_ids, _res_names = struc.get_residues(self.atom_array)
             _res_starts = struc.get_residue_starts(self.atom_array)
-            _sse = struc.annotate_sse(self.atom_array)
             _chain_ids = self.atom_array[_res_starts].chain_id
 
             # need to add _ins_code for cases where author numbering is used
@@ -119,7 +118,7 @@ class Structure:
                 "": pd.NA,
             })
 
-            self._res_df.loc[:, "res_name_oneletter"] = self._res_df.res_name.map(AA3_to_AA1)
+            self._res_df.loc[:, "res_name_oneletter"] = self._res_df.res_name.map(RES3_TO_RES1)
 
         # add solvent accessibility
         if sasa and "sasa" not in self._atom_df.columns:
@@ -137,11 +136,11 @@ class Structure:
             max_sasa = sasa_res_sum.res_name.map(RESIDUE_MAX_SASA)
             sasa_res_sum.loc[:, "rel_sasa_residue"] = sasa_res_sum["sasa_residue"] / max_sasa
 
-            # merge back to residue-level dataframe
+            # merge back to residue-level dataframe (include res_name so HETATM/water sharing res_id do not duplicate)
             self._res_df = self._res_df.merge(
-                sasa_res_sum.drop(["res_name"], axis=1),
+                sasa_res_sum,
                 how="left",
-                on=["res_id", "ins_code", "chain_id"]
+                on=["res_id", "ins_code", "chain_id", "res_name"]
             )
 
         return self._atom_df

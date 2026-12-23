@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 from evedesign.dataset import LabeledInstanceDataset
 from evedesign.system import System, SystemInstance, Entity, Mutant, Mutation, BiopolymerEntity
-from evedesign.types import StatusCallback, ModelStats, EntityPosList
+from evedesign.types import StatusCallback, ModelStats, EntityPosList, Site, SiteType, Metadata
 
 
 class _Core(ABC):
@@ -362,6 +362,54 @@ def assign_scores_to_instances(
     return instances_scored
 
 
+def assign_sites_to_instances(
+    instances: Sequence[SystemInstance],
+    sites_per_instance: Sequence[Sequence[Site] | None],
+    model_name: str,
+    site_type: SiteType | None = None,
+) -> list[SystemInstance]:
+    """
+    Replace prior sites attributed to ``model_name`` (and optionally ``site_type``)
+    in each instance's metadata with ``sites_per_instance``, returning shallow copies
+    with fresh metadata dicts and sites lists so caller-owned metadata is never
+    mutated in place.
+
+    If ``site_type`` is provided, legacy sites of that type without a ``model`` key
+    (or with ``model=None``) are also treated as belonging to ``model_name``.
+    """
+    if len(sites_per_instance) != len(instances):
+        raise ValueError(
+            "Length of sites_per_instance does not match length of instances"
+        )
+
+    instances_updated = [inst.copy() for inst in instances]
+
+    for inst, new_sites in zip(instances_updated, sites_per_instance):
+        existing: list[Site] = (inst.metadata or {}).get("sites") or []
+        if site_type is not None:
+            kept = [
+                site for site in existing
+                if not (
+                    site.get("type") == site_type
+                    and site.get("model") in (None, model_name)
+                )
+            ]
+        else:
+            kept = [
+                site for site in existing
+                if site.get("model") != model_name
+            ]
+
+        if not new_sites and len(kept) == len(existing):
+            continue
+
+        meta: Metadata = dict(inst.metadata) if inst.metadata is not None else {}
+        meta["sites"] = [*kept, *(new_sites or [])]
+        inst.metadata = meta
+
+    return instances_updated
+
+
 class ConditionalMutationScorer(_Core, ABC):
     """
     Interface implemented by classes that can compute conditional probabilities
@@ -376,6 +424,21 @@ class ConditionalMutationScorer(_Core, ABC):
     known positions in order-invariant autoregressive models; check the EVmutation2 implementation as a
     reference example)
     """
+    @staticmethod
+    def _validate_conditional_inputs(
+        instances: Sequence[SystemInstance],
+        entities: Sequence[int],
+        positions: Sequence[int],
+    ) -> None:
+        if not len(instances) == len(entities) == len(positions):
+            raise ValueError(
+                "Sequences for instances, entities and positions must all have same length"
+            )
+        if len(instances) == 0:
+            raise ValueError(
+                "Sequences for instances, entities and positions must be non-empty"
+            )
+
     def score_conditional(
         self,
         instances: Sequence[SystemInstance],
@@ -441,10 +504,7 @@ class ConditionalMutationScorer(_Core, ABC):
         if hasattr(self, "ready_or_raise"):
             self.ready_or_raise()
 
-        if not len(instances) == len(entities) == len(positions):
-            raise ValueError(
-                "Sequences for instances, entities and positions must all have same length"
-            )
+        self._validate_conditional_inputs(instances, entities, positions)
 
         if self.system is None:
             raise ValueError(
@@ -453,11 +513,6 @@ class ConditionalMutationScorer(_Core, ABC):
 
         # validate instance sequences with specific requirements for this class
         self._validate_instances(instances)
-
-        if len(instances) == 0:
-            raise ValueError(
-                "Sequences for instances, entities and positions must be non-empty"
-            )
 
         # validate entity / position per instance as we cannot assume fixed length here
         for instance, entity, pos in zip(instances, entities, positions):
@@ -552,6 +607,22 @@ class MutationScorer(_Core, ABC):
     known positions in order-invariant autoregressive models; check the EVmutation2 implementation as a
     reference example)
     """
+    def _validate_scan_positions(
+        self,
+        instance: SystemInstance,
+        entity: int | None,
+        positions: Sequence[int] | None,
+    ) -> None:
+        if positions is None:
+            return
+        if entity is None:
+            raise ValueError(
+                "Parameter entity must be explicitly specified if using parameter positions"
+            )
+        if len(positions) == 0:
+            raise ValueError("positions must be non-empty when specified")
+        self.valid_positions(positions, instance=instance, entities=entity, raise_invalid=True)
+
     def single_mutation_scan(
         self,
         instance: SystemInstance,
@@ -594,7 +665,7 @@ class MutationScorer(_Core, ABC):
             Must be specified as int if using positions parameter.
         positions
             Subset of positions to score. If None, scores for all positions will be computed across all entities;
-            if specified, must also specify entity.
+            if specified, must also specify entity and contain at least one position.
         status_callback
             Callback function to track computation status
 
@@ -610,18 +681,12 @@ class MutationScorer(_Core, ABC):
                 "No system present on model"
             )
 
-        if positions is not None:
-            if entity is None:
-                raise ValueError(
-                    "Parameter entity must be explicitly specified if using parameter positions"
-                )
-            else:
-                self.valid_positions(positions, instance, entity, raise_invalid=True)
-
         if entity is not None and not 0 <= entity < len(self.system):
             raise ValueError(
                 "Invalid entity selection"
             )
+
+        self._validate_scan_positions(instance, entity, positions)
 
         # create list of all single mutants (all positions)
         mutants = self.system.single_mutants(

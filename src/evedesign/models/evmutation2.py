@@ -281,9 +281,6 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
                     s.cpu(), p.cpu()
                 )
 
-        # TODO: automatically estimate robust maximum possible batch size for decoder if set to "auto"
-        #  depending on available resources, and update self.decoder_batch_size
-
         # return self to allow method chaining
         return self
 
@@ -553,28 +550,16 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
         # as was used for entity specification as we have a fixed-length model
         self._validate_instances([instance])
 
-        if positions is not None and entity is None:
-            raise ValueError(
-                "Parameter entity must be explicitly specified if using parameter positions"
-            )
-
-        entity = 0 if entity is None else entity
-        if entity != 0:
+        if entity is not None and entity != 0:
             raise ValueError("Model can only handle one single entity")
+
+        self._validate_scan_positions(instance, entity, positions)
+        entity = 0 if entity is None else entity
 
         # extract single target entity from system, nd get sequence from instance
         # (we safely can access this as we have verified instance against system)
         target = self.system.biopolymer(0)
         instance_seq = instance[0].rep
-
-        # validate positions
-        if positions is not None:
-            self.valid_positions(positions, entities=0, raise_invalid=True)
-            if len(positions) == 0:
-                return pd.DataFrame(
-                    columns=target.alphabet(include_gap=True),
-                    index=pd.MultiIndex.from_tuples([], names=["entity", "pos", "ref"]),
-                )
 
         with (
             model_param_context(self._load_model, self._delete_model, self.keep_model_after_pred),
@@ -718,13 +703,7 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
     ) -> pd.DataFrame:
         self.ready_or_raise()
 
-        if not len(instances) == len(entities) == len(positions):
-            raise ValueError("Sequences for instances, entities and positions must all have same length")
-
-        if len(instances) == 0:
-            raise ValueError(
-                "Sequences for instances, entities and positions must be non-empty"
-            )
+        self._validate_conditional_inputs(instances, entities, positions)
 
         target = self.system.biopolymer(0)
 

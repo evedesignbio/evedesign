@@ -159,19 +159,18 @@ class IsoelectricPointRestraint(RangeRestraint):
         ph: float = 7.775,
         min_: float = 4.05,  # minimum achievable pI
         max_: float = 12.0,  # maximum achievable pI
-    ):
-        chain_ips = [IsoelectricPoint(seq) for seq in sequences]
+    ) -> float:
+        chain_ips = [IsoelectricPoint(seq) for seq in sequences if seq]
+        if not chain_ips:
+            raise ValueError("Cannot compute isoelectric point for empty sequence(s)")
 
-        def complex_charge(ph: float):
-            return sum(ip.charge_at_pH(ph) for ip in chain_ips)
-
-        charge = complex_charge(ph)
-        if max_ - min_ > 0.0001:
+        while max_ - min_ > 0.0001:
+            charge = sum(ip.charge_at_pH(ph) for ip in chain_ips)
             if charge > 0:
                 min_ = ph
             else:
                 max_ = ph
-            return self._complex_pi(sequences, (min_ + max_) / 2, min_, max_)
+            ph = (min_ + max_) / 2
 
         return ph
 
@@ -210,5 +209,5 @@ class MolecularWeightRestraint(RangeRestraint):
 
     def _calculate_property(self, entity_seqs: Sequence[str]) -> float:
         return sum(
-            ProteinAnalysis(seq).molecular_weight() for seq in entity_seqs
+            ProteinAnalysis(seq).molecular_weight() for seq in entity_seqs if seq
         )

@@ -290,34 +290,21 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
         self.ready_or_raise()
         self._validate_instances_and_max_length([instance])
 
-        if positions is not None and entity is None:
-            raise ValueError(
-                "Parameter entity must be explicitly specified if using parameter positions"
-            )
-
-        entity = 0 if entity is None else entity
-        if entity != 0:
+        if entity is not None and entity != 0:
             raise ValueError("Model can only handle one single entity")
+
+        self._validate_scan_positions(instance, entity, positions)
+        entity = 0 if entity is None else entity
 
         # Get sequence and convert to string if needed
         target = self.system.biopolymer(0)
         instance_seq = instance[0].rep
         instance_seq = "".join(instance_seq)
 
-        # Validate positions (use instance_seq length since ESM2 is variable-length)
-        if positions is not None:
-            self.valid_positions(
-                positions, instance=instance, entities=0, raise_invalid=True
-            )
-        else:
+        # Default to all instance positions (use instance_seq length since ESM2 is variable-length)
+        if positions is None:
             positions = list(
                 range(target.first_index, target.first_index + len(instance_seq))
-            )
-
-        if len(positions) == 0:
-            return pd.DataFrame(
-                columns=target.alphabet(include_gap=False),
-                index=pd.MultiIndex.from_tuples([], names=["entity", "pos", "ref"]),
             )
 
         with model_param_context(self._load_model, self._delete_model, self.keep_model_after_pred):
@@ -532,15 +519,7 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
         """
         self.ready_or_raise()
 
-        if not len(instances) == len(entities) == len(positions):
-            raise ValueError(
-                "Sequences for instances, entities and positions must all have same length"
-            )
-
-        if len(instances) == 0:
-            raise ValueError(
-                "Sequences for instances, entities and positions must be non-empty"
-            )
+        self._validate_conditional_inputs(instances, entities, positions)
 
         target = self.system.biopolymer(0)
 

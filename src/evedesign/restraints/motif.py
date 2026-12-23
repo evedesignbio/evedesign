@@ -10,6 +10,7 @@ from evedesign.model import (
     MutationScorer,
     ConditionalMutationScorer,
     assign_scores_to_instances,
+    assign_sites_to_instances,
 )
 from evedesign.system import System, SystemInstance, StructureChainMap
 from evedesign.types import StatusCallback, Site
@@ -300,25 +301,11 @@ class ExposedMotifRestraint(MotifRestraint):
 
         status_done(status_callback, "Finished scoring")
 
-        # returns shallow copy
-        instances_with_scores = assign_scores_to_instances(
-            instances, scores
+        # assign scores and replace prior sites from this restraint without mutating caller metadata
+        instances_with_scores = assign_scores_to_instances(instances, scores)
+        return assign_sites_to_instances(
+            instances_with_scores,
+            metadata,
+            model_name=self.name,
+            site_type="liability_motif",
         )
-
-        for inst, hits in zip(instances_with_scores, metadata):
-            # a new dict holding a new list as copy() only shallow-copies the metadata to avoid
-            # mutating the passed-in metadata in place; replace prior sites from this restraint
-            existing: list[Site] = (inst.metadata or {}).get("sites") or []
-            kept = [
-                site for site in existing
-                if not (site.get("type") == "liability_motif" and site.get("model") in (None, self.name))
-            ]
-            if not hits and len(kept) == len(existing):
-                continue
-
-            inst.metadata = {
-                **(inst.metadata or {}),
-                "sites": [*kept, *hits],
-            }
-
-        return instances_with_scores

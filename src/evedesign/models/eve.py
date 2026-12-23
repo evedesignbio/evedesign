@@ -181,10 +181,7 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         if self.num_samples < 1:
             raise ValueError("num_samples must be at least 1")
 
-        if self.batch_size == "auto":
-            raise NotImplementedError("Automatic batch_size not yet implemented")
-
-        if self.batch_size is not None and self.batch_size < 1:
+        if self.batch_size < 1:
             raise ValueError("batch_size must be at least 1")
 
         # modelled system
@@ -206,9 +203,6 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         self._neff: float | None = None
         self._aa_dict: dict | None = None
         self._focus_cols: list[int] | None = None
-
-        # working directory for training logs / intermediate checkpoints
-        self._work_dir: str | None = None
 
     @property
     def ready(self):
@@ -336,7 +330,9 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         self._set_device(model)
 
         checkpoint = torch.load(
-            self._checkpoint_path, map_location=torch.device(self.device)
+            self._checkpoint_path,
+            map_location=torch.device(self.device),
+            weights_only=False,
         )
         model.load_state_dict(checkpoint["model_state_dict"])
         model.eval()
@@ -375,65 +371,69 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         # verify if we can model the system
         self.can_model_or_raise(system, data)
 
+        # reset any prior fit/checkpoint state before rebuilding
+        self.model = None
+        self._checkpoint_path = None
+
         # store system with this instance
         self._system = system
         target = self.system.biopolymer(0)
 
         self.model_name = (target.id if target.id is not None else "protein") + "_EVE"
 
-        # working directory for MSA file, sequence weights, and training artefacts
-        self._work_dir = tempfile.mkdtemp(prefix="eve_")
-        msa_path = os.path.join(self._work_dir, "msa.a2m")
-        msa_weights = self._write_msa(target, msa_path)
+        # temporary working directory for MSA file, sequence weights, and training artefacts
+        with tempfile.TemporaryDirectory(prefix="eve_") as work_dir:
+            msa_path = os.path.join(work_dir, "msa.a2m")
+            msa_weights = self._write_msa(target, msa_path)
 
-        weights_location = (
-            str(self.msa_weights_path) if self.msa_weights_path is not None
-            else os.path.join(self._work_dir, "msa_weights.npy")
-        )
-
-        # process the MSA (re-weighting + focus column extraction)
-        status_start(status_callback, "Processing MSA")
-        msa_data = data_utils.MSA_processing(
-            MSA_location=msa_path,
-            theta=self.theta,
-            use_weights=self.use_weights,
-            weights_location=weights_location,
-            preprocess_MSA=self.preprocess_msa,
-            threshold_focus_cols_frac_gaps=self.threshold_focus_cols_frac_gaps,
-            sequence_weights=msa_weights,
-        )
-
-        focus_cols = [int(col) for col in msa_data.focus_cols]
-        if not focus_cols:
-            raise ValueError(
-                "All positions exceed threshold_focus_cols_frac_gaps"
-            )
-        if any(col < 0 or col >= len(target.rep) for col in focus_cols):
-            raise ValueError(
-                "EVE focus columns do not map onto the target sequence positions"
+            weights_location = (
+                str(self.msa_weights_path) if self.msa_weights_path is not None
+                else os.path.join(work_dir, "msa_weights.npy")
             )
 
-        # store lightweight info needed for reconstruction / encoding at scoring time
-        self._seq_len = msa_data.seq_len
-        self._alphabet_size = msa_data.alphabet_size
-        self._neff = msa_data.Neff
-        self._aa_dict = dict(msa_data.aa_dict)
-        self._focus_cols = focus_cols
+            # process the MSA (re-weighting + focus column extraction)
+            status_start(status_callback, "Processing MSA")
+            msa_data = data_utils.MSA_processing(
+                MSA_location=msa_path,
+                theta=self.theta,
+                use_weights=self.use_weights,
+                weights_location=weights_location,
+                preprocess_MSA=self.preprocess_msa,
+                threshold_focus_cols_frac_gaps=self.threshold_focus_cols_frac_gaps,
+                sequence_weights=msa_weights,
+            )
 
-        # load an existing checkpoint if available, otherwise train and save
-        if self.model_checkpoint_path is not None and os.path.exists(self.model_checkpoint_path):
-            status_start(status_callback, "Loading EVE checkpoint")
-            self._checkpoint_path = str(self.model_checkpoint_path)
-        else:
-            status_start(status_callback, "Training EVE VAE")
-            self._train(msa_data)
+            focus_cols = [int(col) for col in msa_data.focus_cols]
+            if not focus_cols:
+                raise ValueError(
+                    "All positions exceed threshold_focus_cols_frac_gaps"
+                )
+            if any(col < 0 or col >= len(target.rep) for col in focus_cols):
+                raise ValueError(
+                    "EVE focus columns do not map onto the target sequence positions"
+                )
+
+            # store lightweight info needed for reconstruction / encoding at scoring time
+            self._seq_len = msa_data.seq_len
+            self._alphabet_size = msa_data.alphabet_size
+            self._neff = msa_data.Neff
+            self._aa_dict = dict(msa_data.aa_dict)
+            self._focus_cols = focus_cols
+
+            # load an existing checkpoint if available, otherwise train and save
+            if self.model_checkpoint_path is not None and os.path.exists(self.model_checkpoint_path):
+                status_start(status_callback, "Loading EVE checkpoint")
+                self._checkpoint_path = str(self.model_checkpoint_path)
+            else:
+                status_start(status_callback, "Training EVE VAE")
+                self._train(msa_data, work_dir)
 
         status_done(status_callback, "EVE model ready")
 
         # return self to allow method chaining
         return self
 
-    def _train(self, msa_data) -> None:
+    def _train(self, msa_data, work_dir: str) -> None:
         """
         Train the EVE VAE and optionally save it to the caller-supplied checkpoint.
         """
@@ -448,8 +448,8 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         )
 
         # redirect logs / intermediate checkpoints to the working directory
-        training_parameters["training_logs_location"] = self._work_dir
-        training_parameters["model_checkpoint_location"] = self._work_dir
+        training_parameters["training_logs_location"] = work_dir
+        training_parameters["model_checkpoint_location"] = work_dir
 
         model = VAE_model.VAE_model(
             model_name=self.model_name,
@@ -495,20 +495,6 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
                     encoding[i, j, k] = 1.0
         return encoding
 
-    def _resolve_batch_size(self, num_seqs: int) -> int:
-        """
-        Resolve self.batch_size into a concrete batch size for a run over num_seqs
-        sequences. A batch_size of None means "no limit", i.e. a single batch holding
-        every sequence; it must be resolved to an int rather than passed to DataLoader
-        directly, which reads batch_size=None as "disable batching" and would instead
-        yield unbatched, single-sequence tensors.
-        """
-        if self.batch_size is not None:
-            return self.batch_size
-
-        # DataLoader requires a positive batch size even when there is nothing to load
-        return max(num_seqs, 1)
-
     def _compute_elbo(
         self,
         seqs: Sequence[str],
@@ -520,11 +506,9 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         one_hot = self._one_hot_encode(seqs)
         self._load_model()
 
-        batch_size = self._resolve_batch_size(len(seqs))
-
         tensor = torch.tensor(one_hot)
         dataloader = DataLoader(
-            tensor, batch_size=batch_size, shuffle=False
+            tensor, batch_size=self.batch_size, shuffle=False
         )
 
         prediction_matrix = torch.zeros((len(seqs), self.num_samples))
@@ -532,13 +516,13 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         with torch.no_grad():
             for batch_idx, batch in enumerate(dataloader):
                 x = batch.type(self.model.dtype).to(self.device)
-                offset = batch_idx * batch_size
+                offset = batch_idx * self.batch_size
                 for sample_idx in range(self.num_samples):
                     elbo, _, _ = self.model.all_likelihood_components(x)
                     prediction_matrix[offset:offset + len(x), sample_idx] = elbo
 
                 if status_callback is not None:
-                    progress = ((batch_idx + 1) * batch_size / len(seqs)) * 100
+                    progress = ((batch_idx + 1) * self.batch_size / len(seqs)) * 100
                     status_callback(
                         "running", min(progress, 100.0),
                         f"Scored {min(offset + len(x), len(seqs))}/{len(seqs)} sequences"
@@ -597,11 +581,9 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
         if not seqs:
             return np.zeros((0, self.model.encoder.z_dim), dtype=np.float32)
 
-        batch_size = self._resolve_batch_size(len(seqs))
-
         tensor = torch.tensor(one_hot)
         dataloader = DataLoader(
-            tensor, batch_size=batch_size, shuffle=False
+            tensor, batch_size=self.batch_size, shuffle=False
         )
 
         latent = []
@@ -613,7 +595,7 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
                 latent.append(mu.detach().cpu().numpy())
 
                 if status_callback is not None:
-                    num_done = min((batch_idx + 1) * batch_size, len(seqs))
+                    num_done = min((batch_idx + 1) * self.batch_size, len(seqs))
                     status_callback(
                         "running", (num_done / len(seqs)) * 100,
                         f"Embedded {num_done}/{len(seqs)} sequences"
@@ -770,13 +752,12 @@ class EVE(BaseModel, Generator, Scorer, Transformer, MutationScorer):
 
         # read z_dim off the decoder being sampled from rather than the encoder config
         z_dim = self.model.decoder.z_dim
-        batch_size = self._resolve_batch_size(num_designs)
 
         sampled = []
 
         with torch.no_grad():
-            for offset in range(0, num_designs, batch_size):
-                num_batch = min(batch_size, num_designs - offset)
+            for offset in range(0, num_designs, self.batch_size):
+                num_batch = min(self.batch_size, num_designs - offset)
 
                 # sample latent vectors from the prior and decode into per-position log-probs
                 z = torch.randn(
