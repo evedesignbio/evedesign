@@ -13,6 +13,7 @@ from numba import jit, prange, get_num_threads, set_num_threads
 from evedesign.constants import (
     MASK,
     GAP,
+    GAP_INSERT,
     VALID_AA_OR_GAP_SORTED,
     VALID_DNA_OR_GAP_SORTED,
     VALID_RNA_OR_GAP_SORTED,
@@ -21,7 +22,7 @@ from evedesign.types import BioPolymer, RepSequence, SequenceMetadata
 from evedesign.utils import shorten, str_to_np_char_view, map_array, index_map
 
 
-REMOVE_INSERTIONS_TRANSLATION = str.maketrans("", "", ascii_lowercase + ".")
+REMOVE_INSERTIONS_TRANSLATION = str.maketrans("", "", ascii_lowercase + GAP_INSERT)
 
 ALPHABETS_OR_GAP_SORTED: dict[str, list[str]] = {
     "protein": VALID_AA_OR_GAP_SORTED,
@@ -61,6 +62,9 @@ def _num_cluster_members(matrix, identity_threshold, exclude_value):
     L_seq = np.sum(matrix != exclude_value, axis=1)
 
     for i in prange(N):
+        if L_seq[i] == 0:
+            num_neighbors[i] = 1
+            continue
         num_neighbors_i = 1 
         for j in range(N):
             if i == j:
@@ -183,7 +187,7 @@ class Sequence:
         Dealigned sequence
         """
         return type(self)(
-            seq=self.seq.replace(GAP, "").upper(),
+            seq=self.seq.replace(GAP, "").replace(GAP_INSERT, "").upper(),
             id=self.id_,
             key=self.key,
             type=self.type_,
@@ -282,6 +286,7 @@ class Sequences:
         sequences = type(self)(
             seqs=[s.remove_insertions() for s in self.seqs],
             aligned=True,
+            type=self.type_,
             weights=self.weights,
             format=self.format_,
             query=self.query,  # match columns are unchanged
@@ -399,9 +404,12 @@ class Sequences:
 
         logger.info(f"Remapping query from {old_q} to {new_q}")
 
-        # match columns = uppercase (aligned) or gap; lowercase = insert (0 cols)
+        # insert columns = lowercase (A3M/A2M) or '.' (A2M insert-column gap)
+        def is_insert(ch: str) -> bool:
+            return ch.islower() or ch == GAP_INSERT
+
         def match_columns(s: str) -> int:
-            return sum(1 for ch in s if not ch.islower())
+            return sum(1 for ch in s if not is_insert(ch))
 
         n_cols = match_columns(old_q)
 
@@ -420,9 +428,9 @@ class Sequences:
                 )
 
         def consume_match_column(hit_str: str, pos: int) -> tuple[str, str, int]:
-            # carry any leading lowercase insert run, then take one match char
+            # carry any leading insert run (lowercase or A2M '.'), then take one match char
             start = pos
-            while pos < len(hit_str) and hit_str[pos].islower():
+            while pos < len(hit_str) and is_insert(hit_str[pos]):
                 pos += 1
             insert_run = hit_str[start:pos]
             if pos >= len(hit_str):
@@ -435,6 +443,9 @@ class Sequences:
             out: list[str] = []
             p = 0
             for c in new_q:
+                if c == GAP_INSERT:
+                    # A2M insert-column gap in query: carries no residue or match column
+                    continue
                 if c.islower():
                     # new-query insertion: hits have no residue here
                     out.append(GAP)
@@ -449,7 +460,7 @@ class Sequences:
                     out.append(col)
 
             # carry any trailing (C-terminal) insert run
-            while p < len(hit_str) and hit_str[p].islower():
+            while p < len(hit_str) and is_insert(hit_str[p]):
                 out.append(hit_str[p])
                 p += 1
 
@@ -468,11 +479,12 @@ class Sequences:
         sequences = type(self)(
             seqs=remapped,
             aligned=True,
+            type=self.type_,
             weights=self.weights,
             format=self.format_,
             # The remapped hits span the new query's residues, not its columns:
             # gaps (deletions) dropped and insertions uppercased.
-            query=new_q.replace(GAP, "").upper()
+            query=new_q.replace(GAP, "").replace(GAP_INSERT, "").upper()
         )
 
         return sequences
@@ -588,47 +600,6 @@ def valid_sequence(
     ]
 
     return len(invalid) == 0, invalid
-
-
-# TODO: following is legacy function superseded by valid_sequence(), remove eventually
-# def valid_protein_sequence(
-#     seq: str,
-#     allow_mask: bool = False,
-#     allow_gap: bool = False,
-#     allow_ambiguous: bool = False,
-# ) -> Tuple[bool, List[Tuple[int, str]]]:
-#     """
-#     Check if a given sequence is a valid protein sequence
-#
-#     Parameters
-#     ----------
-#     seq
-#         Protein seqeunce
-#     allow_mask
-#         Consider mask character as valid symbol (default: False)
-#     allow_gap
-#         Consider gap character as valid symbol (default: False)
-#     allow_ambiguous
-#         Consider ambiguous amino acids as valid symbol (default: False)
-#
-#     Returns
-#     -------
-#     bool
-#         True if valid sequence, False otherwise
-#     str
-#         Invalid characters and their indices in sequence
-#     """
-#     invalid = [
-#         (i, aa) for i, aa in enumerate(seq) if not (
-#             aa in AA_TO_INDEX or
-#             (allow_mask and aa == MASK) or
-#             (allow_gap and aa == GAP)
-#         ) or (
-#             not allow_ambiguous and aa in AA_TO_INDEX and INDEX_TO_AA[AA_TO_INDEX[aa]] != aa
-#         )
-#     ]
-#
-#     return len(invalid) == 0, invalid
 
 
 def read_fasta(f: TextIO):

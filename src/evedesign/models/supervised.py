@@ -140,8 +140,8 @@ class SupervisedPredictorOnEmbeddingsScores(SupervisedBaseModel, Scorer, Mutatio
         self.use_embeddings = use_embeddings
         self.pooling_strategy = pooling
 
-        if batch_size == "auto":
-            raise NotImplementedError("Automatic batch_size not yet implemented")
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
         self.batch_size = batch_size
 
         # update class variable defaults on instance as these will be used by mixin scoring function defaults
@@ -210,8 +210,8 @@ class SupervisedPredictorOnEmbeddingsScores(SupervisedBaseModel, Scorer, Mutatio
             entity for entity in system if entity.type in BioPolymers
         ]
 
-        if len(biopolymer_entities) == 0:
-            return False, "Can only handle systems with at least one biopolymer entity"
+        if len(biopolymer_entities) != len(system):
+            return False, "Can only handle systems consisting of biopolymer entities"
 
         if data is None:
             return False, "Labelled instance must be supplied for building model"
@@ -322,23 +322,36 @@ class SupervisedPredictorOnEmbeddingsScores(SupervisedBaseModel, Scorer, Mutatio
             embeddings = np.zeros((len(instances_t), 0))
 
         if self.use_scores:
-            # extract scores from transformed instances (if using transform() above, these may have been
-            # computed already so need to pay special attention to this case) or be precomputed from outside
-            scores = np.array([
-                inst.score for inst in instances_t if inst.score is not None
-            ])
-
             if override_models or self.scorer is None:
+                # if embedder wasn't already invoked above (use_embeddings=False) and is also a Scorer,
+                # score directly (avoids computing unused embeddings or clobbering precomputed scores
+                # with a non-scoring Transformer)
+                if not self.use_embeddings and not override_models and isinstance(self.embedder, Scorer):
+                    instances_t = self.embedder.score(
+                        instances, status_callback=status_callback
+                    )
+
+                # extract scores from transformed instances (if using transform() above, these may have been
+                # computed already so need to pay special attention to this case) or be precomputed from outside
+                scores = np.array([
+                    inst.score for inst in instances_t if inst.score is not None
+                ])
+
                 if len(scores) != len(instances_t):
                     raise ValueError(
-                        "Missing scores on instances but must be all defined when using " 
-                        "override_models = True and use_scores = True"
+                        "Missing scores on instances; provide precomputed scores or specify a "
+                        "scorer/scoring embedder when use_scores = True"
                     )
             else:
                 # we always compute scores on the fly if an explicit scorer is defined
+                scored_instances = self.scorer.score(instances, status_callback=status_callback)
                 scores = np.array([
-                    inst.score for inst in self.scorer.score(instances)
+                    inst.score for inst in scored_instances if inst.score is not None
                 ])
+                if len(scores) != len(scored_instances):
+                    raise ValueError(
+                        "Scorer returned missing (None) scores for one or more instances"
+                    )
 
             # expand axes for concatenation with feature matrix
             scores = scores[:, np.newaxis]
@@ -358,14 +371,12 @@ class SupervisedPredictorOnEmbeddingsScores(SupervisedBaseModel, Scorer, Mutatio
         override_models: bool,
         status_callback: StatusCallback | None = None  # noqa
     ) -> np.ndarray[tuple[int, int], np.dtype[float]]:
-        if self.batch_size is None:
-            batch_size = len(instances)
-        else:
-            batch_size = self.batch_size
+        if len(instances) == 0:
+            return np.empty((0, 0), dtype=float)
 
         all_x = []
-        for batch_start in range(0, len(instances), batch_size):
-            batch_instances = instances[batch_start:batch_start + batch_size]
+        for batch_start in range(0, len(instances), self.batch_size):
+            batch_instances = instances[batch_start:batch_start + self.batch_size]
 
             x_batch = self._transform_and_validate_instances_batch(
                 batch_instances,
@@ -432,6 +443,11 @@ class SupervisedPredictorOnEmbeddingsScores(SupervisedBaseModel, Scorer, Mutatio
                 "system does not agree to embedder or scorer"
             )
 
+        # reset evaluation statistics so rebuilding without splits never retains stale stats
+        self._scores = None
+        self._y_true = None
+        self._y_pred = None
+
         # retrieve target series, do not use missing values; we drop the test/val split as not used
         # by this model implementation
         instances, values, splits, _ = data.select(
@@ -489,6 +505,9 @@ class SupervisedPredictorOnEmbeddingsScores(SupervisedBaseModel, Scorer, Mutatio
         status_callback: StatusCallback | None = None
     ) -> list[SystemInstance]:
         self.ready_or_raise()
+
+        if len(instances) == 0:
+            return []
 
         x_pred = self._transform_and_validate_instances(
             instances, override_models=False, status_callback=status_callback
@@ -654,12 +673,28 @@ class SklearnPredictorOnEmbeddingsScores(SupervisedPredictorOnEmbeddingsScores):
         self,
         instances_transformed,
     ) -> np.ndarray[tuple[int], np.dtype[float]]:
-        # Predict with sckit-learn model; if a classifier
-        # we use log probabilities instead of class labels
+        # Predict with scikit-learn model; for binary classifiers use log probabilities
+        # (or decision_function when probabilities are unavailable) instead of hard labels.
         if self._is_classifier:
-            return self.predictor.predict_log_proba(
-                instances_transformed
-            )[:, 1].astype(float)
+            if hasattr(self.predictor, "predict_log_proba"):
+                log_proba = self.predictor.predict_log_proba(instances_transformed)
+                if log_proba.ndim != 2 or log_proba.shape[1] != 2:
+                    raise ValueError(
+                        f"Binary classifier expected (2 classes), got shape {log_proba.shape}"
+                    )
+                return log_proba[:, 1].astype(float)
+            elif hasattr(self.predictor, "decision_function"):
+                scores = np.asarray(self.predictor.decision_function(instances_transformed))
+                if scores.ndim != 1:
+                    raise ValueError(
+                        f"Binary classifier expected (1D decision_function), got shape {scores.shape}"
+                    )
+                return scores.astype(float)
+            else:
+                raise TypeError(
+                    f"Classifier {type(self.predictor).__name__} implements neither "
+                    "predict_log_proba() nor decision_function(); cannot produce continuous scores"
+                )
         else:
             return self.predictor.predict(
                 instances_transformed
@@ -970,6 +1005,9 @@ class GpytorchModel(SupervisedPredictorOnEmbeddingsScores):
         status_callback: StatusCallback | None = None
     ) -> list[SystemInstance]:
         self.ready_or_raise()
+
+        if len(instances) == 0:
+            return []
 
         x_pred = self._transform_and_validate_instances(
             instances, override_models=False, status_callback=status_callback

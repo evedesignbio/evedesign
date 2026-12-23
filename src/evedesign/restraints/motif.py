@@ -10,6 +10,7 @@ from evedesign.model import (
     MutationScorer,
     ConditionalMutationScorer,
     assign_scores_to_instances,
+    assign_sites_to_instances,
 )
 from evedesign.system import System, SystemInstance, StructureChainMap
 from evedesign.types import StatusCallback, Site
@@ -94,6 +95,16 @@ class MotifRestraint(BaseModel, Scorer, MutationScorer, ConditionalMutationScore
         else:
             raise ValueError(f"Invalid aggregation function: {exposure_agg}")
 
+
+        if exposure_source not in ("system", "instance", None):
+            raise ValueError(
+                f"Invalid exposure_source: {exposure_source!r} (expected 'system', 'instance', or None)"
+            )
+
+        if missing_exposure not in ("exclude", "include"):
+            raise ValueError(
+                f"Invalid missing_exposure: {missing_exposure!r} (expected 'exclude' or 'include')"
+            )
 
         self.exposure_cutoff = exposure_cutoff
         self.exposure_source = exposure_source
@@ -224,7 +235,7 @@ class ExposedMotifRestraint(MotifRestraint):
         status_callback: StatusCallback | None = None,
     ) -> list[SystemInstance]:
         """
-        Score immunogenicity for full sequence (higher = more immunogenic)
+        Score count of solvent-exposed liability motifs across all entities (higher = more liabilities)
         """
         self.ready_or_raise()
         self._validate_instances(instances)
@@ -261,13 +272,13 @@ class ExposedMotifRestraint(MotifRestraint):
                                 sasa_map.get(start + offset) for offset in motif["exposure_offsets"]  # noqa
                             ]
 
-                            passes = [
-                                (
-                                    (sasa is not None and sasa > self.exposure_cutoff) or
-                                    (sasa is None and self.missing_exposure == "include")
+                            passes = []
+                            for sasa in sasas:
+                                is_missing = sasa is None or bool(np.isnan(sasa))
+                                passes.append(
+                                    (not is_missing and sasa > self.exposure_cutoff) or
+                                    (is_missing and self.missing_exposure == "include")
                                 )
-                                for sasa in sasas
-                            ]
 
                             if not all(passes):
                                 continue
@@ -282,6 +293,7 @@ class ExposedMotifRestraint(MotifRestraint):
                             "subtype": str(motif["name"]),
                             "score": 1.0,
                             "weight": None,
+                            "model": self.name,
                         })
 
             metadata.append(hits)
@@ -289,18 +301,11 @@ class ExposedMotifRestraint(MotifRestraint):
 
         status_done(status_callback, "Finished scoring")
 
-        # returns shallow copy
-        instances_with_scores = assign_scores_to_instances(
-            instances, scores
+        # assign scores and replace prior sites from this restraint without mutating caller metadata
+        instances_with_scores = assign_scores_to_instances(instances, scores)
+        return assign_sites_to_instances(
+            instances_with_scores,
+            metadata,
+            model_name=self.name,
+            site_type="liability_motif",
         )
-
-        for idx, cur_metadata in enumerate(metadata):
-            if instances_with_scores[idx].metadata is None:
-                 instances_with_scores[idx].metadata = {}
-
-            if "sites" not in instances_with_scores[idx].metadata:
-                instances_with_scores[idx].metadata["sites"] = []
-
-            instances_with_scores[idx].metadata["sites"].extend(cur_metadata)
-
-        return instances_with_scores

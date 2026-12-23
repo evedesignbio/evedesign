@@ -1,0 +1,36 @@
+# A worker image for evedesign.remote: this checkout with the `remote` extra, plus the
+# extras of the models it should run, pinned by uv.lock. Launchers start
+# `python -m evedesign.remote.worker` themselves, so there is no entrypoint.
+#
+#   docker build -f Dockerfile.remote -t evedesign-worker .   # core models only
+#   docker build -f Dockerfile.remote --build-arg EXTRAS="remote esm2" -t evedesign-esm2 .   # plus a model's extras
+#
+# Weights: bake them in with a further RUN step, or mount them (target `mounts`).
+FROM python:3.12-slim
+
+COPY --from=ghcr.io/astral-sh/uv:0.11.32 /uv /bin/uv
+
+ARG EXTRAS="remote"
+# A C compiler for the Boltz extras: Triton, which their GPU kernels use, compiles its launcher at run time
+RUN case "$EXTRAS" in *boltz*) \
+      apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+      && rm -rf /var/lib/apt/lists/* ;; \
+    esac
+
+# UV_COMPILE_BYTECODE: workers run as the caller's uid and cannot write .pyc files, so
+# without it every start recompiles numpy, torch, ...
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy \
+    PATH=/opt/venv/bin:$PATH
+
+WORKDIR /opt/evedesign
+COPY pyproject.toml uv.lock README.md ./
+# the dependencies in their own layer, so a source change does not reinstall them
+RUN uv sync --no-cache --frozen --no-dev --no-install-project $(printf -- '--extra %s ' $EXTRAS)
+COPY src ./src
+# --no-cache: uv's cache would otherwise stay in the layer and double the image.
+# pip in the venv: Modal builds its layers on the image with `python -m pip install ...`
+RUN uv sync --no-cache --frozen --no-dev --no-editable $(printf -- '--extra %s ' $EXTRAS) \
+ && uv pip install --no-cache --python /opt/venv/bin/python pip \
+ && python -m pip --version && python -c "import evedesign.remote.worker"
+# workers run as the caller's uid, which cannot write to /opt/evedesign
+WORKDIR /tmp

@@ -29,18 +29,25 @@ def _request_with_retries(
             if raise_for_status:
                 response.raise_for_status()
             return response
-        except requests.exceptions.Timeout:
-            logger.warning("Timeout while contacting %s. Retrying...", context)
-            continue
         except Exception as exc:
             error_count += 1
+            kind = "Timeout" if isinstance(exc, requests.exceptions.Timeout) else "Error"
+            if error_count >= max_retries:
+                logger.warning(
+                    "{} while contacting {} ({}/{}): {}",
+                    kind,
+                    context,
+                    error_count,
+                    max_retries,
+                    exc,
+                )
+                raise
             logger.warning(
-                "Error while contacting %s. Retrying... (%d/%d)",
+                "{} while contacting {}. Retrying... ({}/{}): {}",
+                kind,
                 context,
                 error_count,
                 max_retries,
+                exc,
             )
-            logger.warning("Error: %s", exc)
             time.sleep(retry_sleep)
-            if error_count >= max_retries:
-                raise

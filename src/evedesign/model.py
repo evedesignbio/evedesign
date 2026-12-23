@@ -4,8 +4,8 @@ from typing import Self, Sequence, Any, TypeVar
 import numpy as np
 import pandas as pd
 from evedesign.dataset import LabeledInstanceDataset
-from evedesign.system import System, SystemInstance, Entity, EntityInstance, Mutant, Mutation, BiopolymerEntity
-from evedesign.types import StatusCallback, ModelStats, EntityPosList
+from evedesign.system import System, SystemInstance, Entity, Mutant, Mutation, BiopolymerEntity
+from evedesign.types import StatusCallback, ModelStats, EntityPosList, Site, SiteType, Metadata
 
 
 class _Core(ABC):
@@ -362,6 +362,54 @@ def assign_scores_to_instances(
     return instances_scored
 
 
+def assign_sites_to_instances(
+    instances: Sequence[SystemInstance],
+    sites_per_instance: Sequence[Sequence[Site] | None],
+    model_name: str,
+    site_type: SiteType | None = None,
+) -> list[SystemInstance]:
+    """
+    Replace prior sites attributed to ``model_name`` (and optionally ``site_type``)
+    in each instance's metadata with ``sites_per_instance``, returning shallow copies
+    with fresh metadata dicts and sites lists so caller-owned metadata is never
+    mutated in place.
+
+    If ``site_type`` is provided, legacy sites of that type without a ``model`` key
+    (or with ``model=None``) are also treated as belonging to ``model_name``.
+    """
+    if len(sites_per_instance) != len(instances):
+        raise ValueError(
+            "Length of sites_per_instance does not match length of instances"
+        )
+
+    instances_updated = [inst.copy() for inst in instances]
+
+    for inst, new_sites in zip(instances_updated, sites_per_instance):
+        existing: list[Site] = (inst.metadata or {}).get("sites") or []
+        if site_type is not None:
+            kept = [
+                site for site in existing
+                if not (
+                    site.get("type") == site_type
+                    and site.get("model") in (None, model_name)
+                )
+            ]
+        else:
+            kept = [
+                site for site in existing
+                if site.get("model") != model_name
+            ]
+
+        if not new_sites and len(kept) == len(existing):
+            continue
+
+        meta: Metadata = dict(inst.metadata) if inst.metadata is not None else {}
+        meta["sites"] = [*kept, *(new_sites or [])]
+        inst.metadata = meta
+
+    return instances_updated
+
+
 class ConditionalMutationScorer(_Core, ABC):
     """
     Interface implemented by classes that can compute conditional probabilities
@@ -376,6 +424,21 @@ class ConditionalMutationScorer(_Core, ABC):
     known positions in order-invariant autoregressive models; check the EVmutation2 implementation as a
     reference example)
     """
+    @staticmethod
+    def _validate_conditional_inputs(
+        instances: Sequence[SystemInstance],
+        entities: Sequence[int],
+        positions: Sequence[int],
+    ) -> None:
+        if not len(instances) == len(entities) == len(positions):
+            raise ValueError(
+                "Sequences for instances, entities and positions must all have same length"
+            )
+        if len(instances) == 0:
+            raise ValueError(
+                "Sequences for instances, entities and positions must be non-empty"
+            )
+
     def score_conditional(
         self,
         instances: Sequence[SystemInstance],
@@ -441,10 +504,7 @@ class ConditionalMutationScorer(_Core, ABC):
         if hasattr(self, "ready_or_raise"):
             self.ready_or_raise()
 
-        if not len(instances) == len(entities) == len(positions):
-            raise ValueError(
-                "Sequences for instances, entities and positions must all have same length"
-            )
+        self._validate_conditional_inputs(instances, entities, positions)
 
         if self.system is None:
             raise ValueError(
@@ -485,7 +545,10 @@ class ConditionalMutationScorer(_Core, ABC):
             mutants = [
                 [
                     Mutation(
-                        entity=entity, pos=position, ref=cur_ref, to=to
+                        entity=entity,
+                        pos=position,
+                        ref=("" if to != to.upper() else cur_ref),
+                        to=to,
                     )
                 ] for to in alphabet
             ]
@@ -544,6 +607,22 @@ class MutationScorer(_Core, ABC):
     known positions in order-invariant autoregressive models; check the EVmutation2 implementation as a
     reference example)
     """
+    def _validate_scan_positions(
+        self,
+        instance: SystemInstance,
+        entity: int | None,
+        positions: Sequence[int] | None,
+    ) -> None:
+        if positions is None:
+            return
+        if entity is None:
+            raise ValueError(
+                "Parameter entity must be explicitly specified if using parameter positions"
+            )
+        if len(positions) == 0:
+            raise ValueError("positions must be non-empty when specified")
+        self.valid_positions(positions, instance=instance, entities=entity, raise_invalid=True)
+
     def single_mutation_scan(
         self,
         instance: SystemInstance,
@@ -586,7 +665,7 @@ class MutationScorer(_Core, ABC):
             Must be specified as int if using positions parameter.
         positions
             Subset of positions to score. If None, scores for all positions will be computed across all entities;
-            if specified, must also specify entity.
+            if specified, must also specify entity and contain at least one position.
         status_callback
             Callback function to track computation status
 
@@ -602,18 +681,12 @@ class MutationScorer(_Core, ABC):
                 "No system present on model"
             )
 
-        if positions is not None:
-            if entity is None:
-                raise ValueError(
-                    "Parameter entity must be explicitly specified if using parameter positions"
-                )
-            else:
-                self.valid_positions(positions, instance, entity, raise_invalid=True)
-
         if entity is not None and not 0 <= entity < len(self.system):
             raise ValueError(
                 "Invalid entity selection"
             )
+
+        self._validate_scan_positions(instance, entity, positions)
 
         # create list of all single mutants (all positions)
         mutants = self.system.single_mutants(
@@ -772,6 +845,11 @@ class Transformer(_Core):
     4. Implementation must not mutate the provided instance list (references to embeddings and structures
      can be reused for efficiency when copying, i.e. a shallow copy of SystemInstance and EntityInstance objects
      as provided by SystemInstance.copy() is sufficient)
+
+    5. Implementations return one instance per input instance, in the same order, and must retain
+     pre-existing id values
+
+    6. Implementations must not drop metadata present on the input instances written by other models
     """
     @abstractmethod
     def transform(
@@ -1093,34 +1171,49 @@ def system_subset_model(model_class: type[M]) -> type[M]:
         def stats(self) -> ModelStats | None:
             return self.model.stats()
 
-        @staticmethod
-        def _resolve_entity_subset(
-            system: System,
-            entity_subset: Sequence[int] | None,
-        ) -> list[int]:
-            subset = sorted(set(range(len(system)) if entity_subset is None else entity_subset))
-            for idx in subset:
-                if idx < 0 or idx >= len(system):
-                    raise ValueError(f"Invalid entity index: {idx}")
-
-            return subset
-
-        @classmethod
-        def _filter_system(
-            cls,
-            system: System,
-            entity_subset: Sequence[int] | None = None,
-        ) -> System:
-            return System([
-                system[entity_idx]
-                for entity_idx in cls._resolve_entity_subset(system, entity_subset)
-            ])
-
         def _filter_instance(self, instance) -> SystemInstance:
             # filter entity instance to subset of entities, must keep order
-            return SystemInstance([
-                instance[idx] for idx in sorted(self.entity_subset)
-            ])
+            return instance.subset_entities(self.entity_subset)
+
+        def _widen(
+            self,
+            returned: SystemInstance,
+            given: SystemInstance,
+            id_from_given: bool,
+        ) -> SystemInstance:
+            """
+            A new instance over the full system, from one the wrapped model returned over its
+            subset. Metadata is preserved if available on the outer layer, not passed on
+            from the inner layer.
+
+            Parameters
+            ----------
+            returned
+                What the wrapped model returned over the subset
+            given
+                The source instance over the full system
+            id_from_given
+                If True, use id from outer layer (score, transform), otherwise use
+                the id from inner layer (generate)
+
+            Returns
+            -------
+            Widened instance
+            """
+            return type(given)(
+                entity_instances=[
+                    (
+                        returned[self.entity_subset_map[entity_idx]]
+                        if entity_idx in self.entity_subset_map
+                        else given[entity_idx].copy()
+                    )
+                    for entity_idx, _ in enumerate(self.system_full)
+                ],
+                score=returned.score,
+                confidence=returned.confidence,
+                metadata=given.metadata.copy() if given.metadata is not None else None,
+                id=given.id if id_from_given else returned.id,
+            )
 
         def _map_entity(self, entity: int | None):
             # check and map selected entity
@@ -1144,7 +1237,7 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             entity_subset: Sequence[int] | None = None,
         ) -> tuple[bool, str]:
             return model_class.can_model(
-                cls._filter_system(system, entity_subset), data
+                system.subset_entities(entity_subset), data
             )
 
         def build(
@@ -1155,14 +1248,17 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             entity_subset: Sequence[int] | None = None,
         ) -> Self:
             # normalize subset once (None -> all entities), then derive everything from it
-            self.entity_subset = self._resolve_entity_subset(system, entity_subset)
-            self.system_subset = System([system[idx] for idx in self.entity_subset])
+            self.entity_subset = system.resolve_entity_subset(entity_subset)
+            self.system_subset = system.subset_entities(self.entity_subset)
             self.entity_subset_map = {
                 full_index: filt_index for filt_index, full_index in enumerate(self.entity_subset)
             }
             self.system_full = system
 
-            # build wrapped model on filtered system
+            # build wrapped model on the filtered system, with its data cut to the same subset
+            if isinstance(data, LabeledInstanceDataset):
+                data = data.subset_entities(self.entity_subset)
+
             self.model.build(
                 self.system_subset, data, status_callback
             )
@@ -1207,16 +1303,10 @@ def system_subset_model(model_class: type[M]) -> type[M]:
                 instances_filt, status_callback
             )
 
-            # copy original instances and assign scores/confidences from filtered instances
-            instances_full = [
-                inst.copy() for inst in instances
+            return [
+                self._widen(returned, given, id_from_given=True)
+                for returned, given in zip(instances_filt_scored, instances, strict=True)
             ]
-
-            for inst_full, inst_filt in zip(instances_full, instances_filt_scored):
-                inst_full.score = inst_filt.score
-                inst_full.confidence = inst_filt.confidence
-
-            return instances_full
 
         def score_conditional(
             self,
@@ -1318,6 +1408,8 @@ def system_subset_model(model_class: type[M]) -> type[M]:
             instances_full = self.system.mutate(instance, mutants)
             assert len(instances_full) == len(instances_filt_scored), "Instance list length mismatch"
 
+            # the entity instances have to come from mutating the full system, so the wrapped
+            # model's score and confidence are carried across rather than its instances widened
             for inst_full, inst_filt in zip(instances_full, instances_filt_scored):
                 inst_full.score = inst_filt.score
                 inst_full.confidence = inst_filt.confidence
@@ -1344,20 +1436,10 @@ def system_subset_model(model_class: type[M]) -> type[M]:
                 instances_filt, entity_mapped, status_callback
             )
 
-            # update transformed instances by filling in original entity instances from full instances
-            # for entities not covered by subset model
-            for instance_transformed, instance_full in zip(instances_transformed, instances):
-                entity_instances = [
-                    (
-                        instance_transformed[self.entity_subset_map[entity_idx]]
-                        if entity_idx in self.entity_subset_map
-                        else instance_full[entity_idx]
-                    )
-                    for entity_idx, _ in enumerate(self.system_full)
-                ]
-                instance_transformed.data = entity_instances
-
-            return instances_transformed
+            return [
+                self._widen(returned, given, id_from_given=True)
+                for returned, given in zip(instances_transformed, instances, strict=True)
+            ]
 
         def generate(
             self,
@@ -1394,19 +1476,14 @@ def system_subset_model(model_class: type[M]) -> type[M]:
                 status_callback=status_callback
             )
 
-            # update designs by filling unspecified instances for entities not covered by subset model
-            for instance in designs:
-                entity_instances = [
-                    (
-                        instance[self.entity_subset_map[entity_idx]]
-                        if entity_idx in self.entity_subset_map
-                        else EntityInstance()
-                    )
-                    for entity_idx, _ in enumerate(self.system_full)
-                ]
-                instance.data = entity_instances
+            # an entity not designed receives the rep from the system, do not validate
+            # as these parts of the system might be designed elsewhere in the tree
+            system_instance = self.system_full.rep_to_instance(validate=False)
 
-            return designs
+            return [
+                self._widen(design, system_instance, id_from_given=False)
+                for design in designs
+            ]
 
     # remove methods which are not present on parent (eg transform) so it behaves
     # exactly the same to the outside world
@@ -1414,4 +1491,9 @@ def system_subset_model(model_class: type[M]) -> type[M]:
         if not hasattr(model_class, attr) and not attr.startswith("_"):
             delattr(SubsetModel, attr)
 
+
+    # the wrapped class, by the usual __wrapped__ convention, so class-level questions
+    # (e.g. requires_gpu, which SubsetModel answers through instance properties) can be
+    # answered without constructing it
+    SubsetModel.__wrapped__ = model_class
     return SubsetModel

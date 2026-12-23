@@ -76,14 +76,9 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
 
         self.batch_size = batch_size
 
-        if self.batch_size != "auto" and self.batch_size < 1:
+        if self.batch_size < 1:
             raise ValueError(
-                "decoder_batch_size must be at least 1 or 'auto'"
-            )
-
-        if self.batch_size == "auto":
-            raise NotImplementedError(
-                "Automatic batch_size not yet implemented"
+                "batch_size must be at least 1"
             )
 
         self.token_ids = None
@@ -221,6 +216,9 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
         self.ready_or_raise()
         self._validate_instances_and_max_length(instances)
 
+        if len(instances) == 0:
+            return []
+
         # Convert any sequence arrays to strings
         sequences = []
         for instance in instances:
@@ -292,28 +290,21 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
         self.ready_or_raise()
         self._validate_instances_and_max_length([instance])
 
-        if positions is not None and entity is None:
-            raise ValueError(
-                "Parameter entity must be explicitly specified if using parameter positions"
-            )
-
-        entity = 0 if entity is None else entity
-        if entity != 0:
+        if entity is not None and entity != 0:
             raise ValueError("Model can only handle one single entity")
+
+        self._validate_scan_positions(instance, entity, positions)
+        entity = 0 if entity is None else entity
 
         # Get sequence and convert to string if needed
         target = self.system.biopolymer(0)
         instance_seq = instance[0].rep
         instance_seq = "".join(instance_seq)
 
-        # Validate positions
-        if positions is not None:
-            self.valid_positions(
-                positions, instance=instance, entities=0, raise_invalid=True
-            )
-        else:
+        # Default to all instance positions (use instance_seq length since ESM2 is variable-length)
+        if positions is None:
             positions = list(
-                range(target.first_index, target.first_index + len(target.rep))
+                range(target.first_index, target.first_index + len(instance_seq))
             )
 
         with model_param_context(self._load_model, self._delete_model, self.keep_model_after_pred):
@@ -527,19 +518,18 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
         using masked-marginals approach with batching for efficiency
         """
         self.ready_or_raise()
+
+        self._validate_conditional_inputs(instances, entities, positions)
+
+        target = self.system.biopolymer(0)
+
         self._validate_instances_and_max_length(instances)
 
         # Validate input parameters
         if set(entities) != {0}:
             raise ValueError("Can only specify entities with index 0")
 
-        if not len(instances) == len(entities) == len(positions):
-            raise ValueError(
-                "Sequences for instances, entities and positions must all have same length"
-            )
-
         # Validate positions
-        target = self.system.biopolymer(0)
         for instance, pos in zip(instances, positions):
             self.valid_positions(
                 [pos], instance=instance, entities=0, raise_invalid=True
@@ -654,6 +644,9 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
         if entity != 0:
             raise ValueError("Model can only handle one single entity")
 
+        if len(instances) == 0:
+            return []
+
         with model_param_context(self._load_model, self._delete_model, self.keep_model_after_pred):
             transformed_instances = []
 
@@ -693,16 +686,16 @@ class ESM2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, Transfo
 
                         # Create a new SystemInstance with this entity
                         new_instance = instance.copy()
-                        new_instance.entity_instances = [new_entity]
 
                         # Get sequence length (excluding padding)
                         # -2 for special tokens
                         seq_len = len(self.tokenizer.encode(sequences[i])) - 2
 
                         # Store the embedding (excluding the first token which is the start token)
+                        # float() to ensure float32
                         new_entity.embedding = hidden_states[
                             i, 1:seq_len+1
-                        ].cpu().numpy()
+                        ].float().cpu().numpy()
                         # Replace the entity instance in copied system instance
                         new_instance.data = [new_entity]
 

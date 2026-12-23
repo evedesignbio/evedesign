@@ -36,6 +36,25 @@ def cluster_sequences_mmseqs(
     (i) indices of picked sequences (list[int]) in input sequence list; each list element represents a cluster
     (ii) corresponding cluster indices (list[int]) for all input sequences, same length as input sequence list
     """
+    if len(sequences) == 0:
+        raise ValueError("sequences must be non-empty")
+    if target_num_clusters < 1:
+        raise ValueError("target_num_clusters must be at least 1")
+    if num_iterations < 1:
+        raise ValueError("num_iterations must be at least 1")
+    if priorities is not None and len(priorities) != len(sequences):
+        raise ValueError(
+            f"Length of priorities ({len(priorities)}) must match length of sequences ({len(sequences)})"
+        )
+
+    def _run_mmseqs(cmd: list[str]) -> None:
+        ret = subprocess.run(cmd, capture_output=True)
+        if ret.returncode != 0:
+            raise RuntimeError(
+                f"MMseqs2 command failed (returncode={ret.returncode}): {' '.join(cmd)}\n"
+                f"stderr: {ret.stderr.decode(errors='replace')}"
+            )
+
     with tempfile.TemporaryDirectory() as tempdir:
         tempdir = Path(tempdir)
 
@@ -46,7 +65,7 @@ def cluster_sequences_mmseqs(
                 f.write(f">{i}\n{sequence}\n")
 
         # Write priorities to a temporary TSV file if provided
-        if priorities:
+        if priorities is not None:
             priority_file = tempdir / "priority.tsv"
             with priority_file.open("w") as f:
                 for i, weight in enumerate(priorities):
@@ -57,10 +76,7 @@ def cluster_sequences_mmseqs(
         # Create MMseqs DB
         db = tempdir / "sequences.db"
         base_res  = tempdir / "res"
-        subprocess.run(
-            [mmseqs_path, "createdb", str(fasta), str(db)],
-            capture_output=True
-        )
+        _run_mmseqs([mmseqs_path, "createdb", str(fasta), str(db)])
         
         # Binary search on --min-seq-id
         low = 0.00
@@ -69,11 +85,16 @@ def cluster_sequences_mmseqs(
         best_thr = 0.0
         best_count = 0
         best_resdir = ""
+        seen_thrs: set[float] = set()
 
         for i in range(num_iterations):
             thr = round((low + high)/2, 2)
+            if thr in seen_thrs:
+                break
+            seen_thrs.add(thr)
+
             thr_str = f"{thr:.2f}"
-            resdir  = f"{base_res}_{thr_str.replace('.', '')}"
+            resdir  = f"{base_res}_iter{i}_{thr_str.replace('.', '')}"
 
             cmd = [
                 mmseqs_path, 
@@ -86,10 +107,10 @@ def cluster_sequences_mmseqs(
                 "--cov-mode", "1", # enforces larger coverage of member sequences
                 "-c", "0.90",
             ]
-            if priorities:
+            if priority_file is not None:
                 cmd.extend(["--weights", str(priority_file)])
             
-            subprocess.run(cmd, capture_output=True)
+            _run_mmseqs(cmd)
 
             # Number of clusters
             count = sum(1 for _ in open(f"{resdir}.index", "rb"))
@@ -115,14 +136,11 @@ def cluster_sequences_mmseqs(
         # print(f"==> Best: thr={best_thr} → {best_count} clusters")
 
         # Save best result to final directory
-        subprocess.run([mmseqs_path, "mvdb", best_resdir, base_res], capture_output=True)
+        _run_mmseqs([mmseqs_path, "mvdb", best_resdir, str(base_res)])
 
         # Create cluster.tsv file mapping representatives to members
         tsv = tempdir / "cluster.tsv"
-        subprocess.run(
-            [mmseqs_path, "createtsv", str(db), str(db), base_res, tsv],
-            capture_output=True
-        )
+        _run_mmseqs([mmseqs_path, "createtsv", str(db), str(db), str(base_res), str(tsv)])
 
         # Parse cluster.tsv to build return values
         rep_indices: list[int] = []

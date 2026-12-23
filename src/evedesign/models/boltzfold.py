@@ -109,6 +109,9 @@ class BoltzFoldTransformer(BaseModel, Transformer, Scorer):
                 "boltz package could not be imported. Is it installed already?"
             )
 
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
         self.model_dir_path = model_dir_path
         self.batch_size = batch_size
         self.keep_model_after_build = keep_model_after_build
@@ -235,7 +238,6 @@ class BoltzFoldTransformer(BaseModel, Transformer, Scorer):
         self,
         instances: Sequence[SystemInstance],
         entity: int | None = None,
-        use_msa: bool | None = None,
         status_callback: StatusCallback | None = None,
     ) -> list[SystemInstance]:
         """
@@ -255,9 +257,6 @@ class BoltzFoldTransformer(BaseModel, Transformer, Scorer):
         """
         self.ready_or_raise()
 
-        if use_msa is None:
-            use_msa = self.use_msa
-
         # Validate all instances against the system
         self._validate_instances(instances)
 
@@ -266,6 +265,9 @@ class BoltzFoldTransformer(BaseModel, Transformer, Scorer):
                 "Per-entity folding is not yet implemented. "
                 "Pass entity=None to fold all entities as a complex."
             )
+
+        if len(instances) == 0:
+            return []
 
         fold_system = self._system
         fold_instances = list(instances)
@@ -283,7 +285,7 @@ class BoltzFoldTransformer(BaseModel, Transformer, Scorer):
             yaml_path = tmp_dir / "inputs" / f"{record_id}.yaml"
             system_instance_to_yaml(
                 fold_system, instance, yaml_path,
-                use_msa=use_msa,
+                use_msa=self.use_msa,
             )
             yaml_paths.append(yaml_path)
             record_ids.append(record_id)
@@ -433,5 +435,7 @@ class BoltzFoldTransformer(BaseModel, Transformer, Scorer):
         )
 
         return assign_scores_to_instances(
-            instances, [inst.score for inst in transformed]
+            instances,
+            [inst.score for inst in transformed],
+            confidences=[inst.confidence for inst in transformed],
         )

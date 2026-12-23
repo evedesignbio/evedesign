@@ -134,6 +134,28 @@ def _deserialize_chain_map(s: dict[str, Any] | None) -> StructureChainMap | None
 
     return deserialized_map
 
+def _resolve_entity_subset(num_entities: int, entity_subset: Sequence[int] | None) -> list[int]:
+    """
+    Normalize a selection of entities to sorted, unique indices
+
+    Parameters
+    ----------
+    num_entities
+        Number of entities the selection refers to
+    entity_subset
+        Indices of the selected entities, or None to select all of them
+
+    Returns
+    -------
+    Indices of the selected entities, sorted and without duplicates
+    """
+    subset = sorted(set(range(num_entities) if entity_subset is None else entity_subset))
+    for entity_idx in subset:
+        if entity_idx < 0 or entity_idx >= num_entities:
+            raise ValueError(f"Invalid entity index: {entity_idx}")
+
+    return subset
+
 def _serialize_optional_list(x: Sequence[Any] | None):
     if x is None:
         return None
@@ -920,7 +942,7 @@ class EntityInstance:
             See notes above regarding encoding of insertions and deletions.
         embedding
             Transformation of entity instance into per-residue embedding (2D array) or
-            per-entity embedding (1D array) space
+            per-entity embedding (1D array) space, as a float32 numpy array
         models
             Structural models associated with each of the entities in the system.
             Set to None if no structural models are available.
@@ -928,6 +950,17 @@ class EntityInstance:
         self.rep = _rep_to_np_array(rep)
         self.embedding = embedding
         self.models = models
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # embeddings are stored as float32 (types.Embedding), checked/coerced on every
+        # assignment: in __init__ and where models set them later
+        if name == "embedding" and value is not None:
+            if not (isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.floating)):
+                raise TypeError(
+                    f"embedding must be a floating-point numpy array, got {getattr(value, 'dtype', type(value).__name__)}"
+                )
+            value = value.astype(np.float32, copy=False)
+        super().__setattr__(name, value)
 
     def __repr__(self):
         if self.models is not None:
@@ -989,7 +1022,7 @@ class EntityInstance:
         embedding = entity_inst_dict.get("embedding")
         return cls(
             rep=entity_inst_dict.get("rep"),
-            embedding=np.array(embedding) if embedding is not None else None,
+            embedding=np.array(embedding, dtype=np.float32) if embedding is not None else None,
             models=_deserialize_chain_map(entity_inst_dict.get("models")),
         )
 
@@ -1074,6 +1107,32 @@ class SystemInstance(UserList[EntityInstance]):
             score=self.score,
             confidence=self.confidence,
             metadata=self.metadata.copy() if self.metadata is not None else None,
+            id=self.id
+        )
+
+    def subset_entities(self, entity_subset: Sequence[int] | None = None) -> Self:
+        """
+        Reduce instance to a subset of its entity instances, keeping their order
+
+        Score, confidence and id are set from inner layer, metadata is retained from
+        outer layer to avoid unnecessary complexity from ensuring consistency
+        and merging.
+
+        Parameters
+        ----------
+        entity_subset
+            Indices of the entity instances to keep, or None to keep all of them
+
+        Returns
+        -------
+        Instance of the selected entity instances, in ascending index order
+        """
+        kept = _resolve_entity_subset(len(self), entity_subset)
+        return type(self)(
+            entity_instances=[self[entity_idx].copy() for entity_idx in kept],
+            score=self.score,
+            confidence=self.confidence,
+            metadata=None,
             id=self.id
         )
 
@@ -1216,6 +1275,42 @@ class System(UserList[Entity]):
         Deep copy of system
         """
         return deepcopy(self)
+
+    def resolve_entity_subset(self, entity_subset: Sequence[int] | None = None) -> list[int]:
+        """
+        Normalize a selection of the system's entities to sorted, unique indices
+
+        Parameters
+        ----------
+        entity_subset
+            Indices of the selected entities, or None to select all entities of the system
+
+        Returns
+        -------
+        Indices of the selected entities, sorted and without duplicates
+        """
+        return _resolve_entity_subset(len(self), entity_subset)
+
+    def subset_entities(self, entity_subset: Sequence[int] | None = None) -> Self:
+        """
+        Reduce system to a subset of its entities, keeping their order
+
+        As in Entity.copy(deep=False), the entities are shallow copies, so a model handed the
+        reduced system cannot rebind their attributes on this one; use copy() for deep copies
+
+        Parameters
+        ----------
+        entity_subset
+            Indices of the entities to keep, or None to keep all of them
+
+        Returns
+        -------
+        System of the selected entities, in ascending index order
+        """
+        return type(self)([
+            self[entity_idx].copy(deep=False)
+            for entity_idx in self.resolve_entity_subset(entity_subset)
+        ])
 
     def biopolymers(self) -> Iterator[tuple[int, "BiopolymerEntity"]]:
         """
@@ -1577,7 +1672,11 @@ class System(UserList[Entity]):
             for entity, entity_instance in zip(self.data, instance)
         ])
 
-    def rep_to_instance(self, require_reps: bool = False) -> SystemInstance:
+    def rep_to_instance(
+        self,
+        require_reps: bool = False,
+        validate: bool = True,
+    ) -> SystemInstance:
         """
         Transform system into its own system instance
         (e.g. for scoring WT sequence that design was started from),
@@ -1591,6 +1690,8 @@ class System(UserList[Entity]):
         ----------
         require_reps
             Set to True if all entities must have a defined rep
+        validate
+            If True, ensure that the created instance is valid (e.g. does not contain mask symbols)
 
         Returns
         -------
@@ -1601,7 +1702,8 @@ class System(UserList[Entity]):
             for entity in self.data
         ])
 
-        self.valid_instance(instance, require_reps=require_reps, raise_invalid=True)
+        if validate:
+            self.valid_instance(instance, require_reps=require_reps, raise_invalid=True)
 
         return instance
 

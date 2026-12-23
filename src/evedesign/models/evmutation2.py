@@ -130,16 +130,13 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
 
         if self.encoder_num_samples < 1 or self.decoder_num_full_samples < 1 or self.decoder_num_mutant_samples < 1:
             raise ValueError(
-                "encoder_num_samples, decoder_num_single_samples and decoder_num_single_samples must all be > 0"
+                "encoder_num_samples, decoder_num_full_samples and decoder_num_mutant_samples must all be > 0"
             )
 
-        if self.decoder_batch_size != "auto" and self.decoder_batch_size < 1:
+        if self.decoder_batch_size < 1:
             raise ValueError(
-                "decoder_batch_size must be at least 1 or 'auto'"
+                "decoder_batch_size must be at least 1"
             )
-
-        if self.decoder_batch_size == "auto":
-            raise NotImplementedError("Automatic batch_size not yet implemented")
 
         # encodings created when calling build() method;
         # first for permanent association with object
@@ -284,9 +281,6 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
                     s.cpu(), p.cpu()
                 )
 
-        # TODO: automatically estimate robust maximum possible batch size for decoder if set to "auto"
-        #  depending on available resources, and update self.decoder_batch_size
-
         # return self to allow method chaining
         return self
 
@@ -329,7 +323,6 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
                 self._pair_rep_on_device = None
                 self._pos_mask_on_device = None
                 self._release_cache()
-                assert False, "Should not come here with current implementation"
 
     def generate(
         self,
@@ -439,8 +432,6 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
         np.ndarray[tuple[int], np.dtype[float]],
         np.ndarray[tuple[int, int, int, int, int], np.dtype[float]] | None,
     ]:
-        self.ready_or_raise()
-
         # validate sequences
         self._validate_instances(instances)
 
@@ -497,6 +488,10 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
         instances: Sequence[SystemInstance],
         status_callback: StatusCallback | None = None,
     ) -> list[SystemInstance]:
+        self.ready_or_raise()
+        if len(instances) == 0:
+            return []
+
         scores, _ = self._score_embed(
             instances, status_callback, return_embeddings=False
         )
@@ -511,9 +506,13 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
         entity: int | None = None,
         status_callback: StatusCallback | None = None
     ) -> list[SystemInstance]:
+        self.ready_or_raise()
         entity = 0 if entity is None else entity
         if entity != 0:
             raise ValueError("Model can only handle one single entity")
+
+        if len(instances) == 0:
+            return []
 
         scores, embeddings =  self._score_embed(
             instances, status_callback, return_embeddings=True
@@ -530,7 +529,7 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
         for i, inst in enumerate(instances_transformed):
             inst.score = scores[i]
             inst.confidence = None
-            inst[0].embedding = embeddings_agg[i]
+            inst[0].embedding = embeddings_agg[i].astype(np.float32, copy=False)
 
         return instances_transformed
 
@@ -551,27 +550,20 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
         # as was used for entity specification as we have a fixed-length model
         self._validate_instances([instance])
 
-        if positions is not None and entity is None:
-            raise ValueError(
-                "Parameter entity must be explicitly specified if using parameter positions"
-            )
-
-        entity = 0 if entity is None else entity
-        if entity != 0:
+        if entity is not None and entity != 0:
             raise ValueError("Model can only handle one single entity")
+
+        self._validate_scan_positions(instance, entity, positions)
+        entity = 0 if entity is None else entity
 
         # extract single target entity from system, nd get sequence from instance
         # (we safely can access this as we have verified instance against system)
         target = self.system.biopolymer(0)
         instance_seq = instance[0].rep
 
-        # validate positions
-        if positions is not None:
-            self.valid_positions(positions, entities=0, raise_invalid=True)
-
         with (
             model_param_context(self._load_model, self._delete_model, self.keep_model_after_pred),
-            self._reps_on_device()
+            self._reps_on_device(self.keep_model_after_pred)
         ):
             # get number of encoder samples (single/pair representations)
             num_encodings = self._single_rep_on_device.shape[0]
@@ -638,6 +630,9 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
             instance, mutants, deletions=True, insertions=False, raise_invalid=True
         )
 
+        if len(mutants) == 0:
+            return []
+
         # extract single target entity from system, and get sequence from instance
         # (we safely can access this as we have verified instance against system)
         target = self.system.biopolymer(0)
@@ -652,7 +647,7 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
 
         with (
             model_param_context(self._load_model, self._delete_model, self.keep_model_after_pred),
-            self._reps_on_device()
+            self._reps_on_device(self.keep_model_after_pred)
         ):
             # get number of encoder samples (single/pair representations)
             num_encodings = self._single_rep_on_device.shape[0]
@@ -708,17 +703,16 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
     ) -> pd.DataFrame:
         self.ready_or_raise()
 
+        self._validate_conditional_inputs(instances, entities, positions)
+
+        target = self.system.biopolymer(0)
+
         # validate instance sequences
         self._validate_instances(instances)
 
         # validate entity specification (only handle single entity for now)
         if set(entities) != {0}:
             raise ValueError("Can only specify entities with index 0")
-
-        if not len(instances) == len(entities) == len(positions):
-            raise ValueError("Sequences for instances, entities and positions must all have same length")
-
-        target = self.system.biopolymer(0)
 
         # validate positions
         self.valid_positions(positions, entities=0, raise_invalid=True)
@@ -731,7 +725,7 @@ class EVmutation2(BaseModel, Scorer, MutationScorer, ConditionalMutationScorer, 
 
         with (
             model_param_context(self._load_model, self._delete_model, self.keep_model_after_pred),
-            self._reps_on_device()
+            self._reps_on_device(self.keep_model_after_pred)
         ):
             scores = self.model.decoder.score_conditional(
                 seqs=seqs,

@@ -1,11 +1,16 @@
+import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
+import biotite.structure as struc
+from biotite.structure.io.pdbx import CIFFile, set_structure
 
 from evedesign.models.boltz.convert import (
-    _write_a3m, _write_csv, system_instance_to_yaml,
+    _write_a3m, _write_csv, system_instance_to_yaml, prediction_to_instance,
 )
+from evedesign.types import SCORE_COMPONENT_KEY
 from evedesign.sequence import Sequence, Sequences
 from evedesign.system import Entity, EntityInstance, System, SystemInstance, Protein
 
@@ -104,8 +109,9 @@ def test_msa_file_is_written_per_instance(tmp_path):
 
 
 def test_write_csv_real_mmseqs_pair_keys(tmp_path):
-    # Thomas's producer emits "pair-0", "pair-1", ... in order. First-appearance
-    # mapping must reproduce the old strip-"pair-" behavior: taxonomy_ids 0, 1.
+    # Query occupies key=0; paired hits are numbered from 1 by first appearance
+    # so they never collide with the query row in Boltz-2's construct_paired_msa
+    # (matching Boltz's own compute_msa output).
     hits = [
         Sequence("MAST", id="p0", key="pair-0"),
         Sequence("VAST", id="p1", key="pair-1"),
@@ -119,8 +125,8 @@ def test_write_csv_real_mmseqs_pair_keys(tmp_path):
     assert rows == [
         "key,sequence",
         "0,MAST",      # query first
-        "0,MAST",      # hit p0: pair-0 -> taxid 0
-        "1,VAST",      # hit p1: pair-1 -> taxid 1
+        "1,MAST",      # hit p0: pair-0 -> taxid 1
+        "2,VAST",      # hit p1: pair-1 -> taxid 2
         "-1,GAST",     # unpaired -> -1
     ]
 
@@ -148,8 +154,8 @@ def test_write_csv_is_key_format_agnostic(tmp_path):
     assert a1_tax == a2_tax                       # shared key -> shared taxid
     assert b1_tax != a1_tax                        # distinct key -> distinct taxid
     assert rows[5] == "-1,KAST"                   # unpaired -> -1
-    # taxonomy_ids are stable integers by first appearance
-    assert {a1_tax, b1_tax} == {"0", "1"}
+    # taxonomy_ids are stable 1-based integers by first appearance (0 reserved for query)
+    assert {a1_tax, b1_tax} == {"1", "2"}
 
 
 def test_write_csv_remaps_and_preserves_pairing(tmp_path):
@@ -166,7 +172,163 @@ def test_write_csv_remaps_and_preserves_pairing(tmp_path):
     assert rows == [
         "key,sequence",
         "0,MST",
-        "0,MST",
-        "0,VST",
+        "1,MST",
+        "1,VST",
         "-1,GST",
     ]
+
+
+def test_write_csv_shared_taxids_across_chains_with_staggered_keys(tmp_path):
+    # Multi-chain system with query-leading paired MSAs (as produced by
+    # add_sequences_mmseqs2) where chain B is missing an intermediate pair key:
+    # shared key_to_taxid keeps matching keys aligned across chains, and
+    # 1-based taxids prevent the first non-query hit from colliding with key=0.
+    entity_a = Protein(
+        rep="MAST",
+        id="A",
+        first_index=1,
+        sequences=Sequences(
+            seqs=[
+                Sequence("MAST", id="q", key="pair-0"),
+                Sequence("VAST", id="p1", key="pair-1"),
+                Sequence("GAST", id="p2", key="pair-2"),
+            ],
+            aligned=True,
+            format="a3m",
+            query="MAST",
+        ),
+    )
+    entity_b = Protein(
+        rep="KLMN",
+        id="B",
+        first_index=1,
+        sequences=Sequences(
+            seqs=[
+                Sequence("KLMN", id="q", key="pair-0"),
+                Sequence("RLMN", id="p2", key="pair-2"),  # pair-1 absent in chain B
+            ],
+            aligned=True,
+            format="a3m",
+            query="KLMN",
+        ),
+    )
+    system = System([entity_a, entity_b])
+    yaml_path = tmp_path / "complex.yaml"
+    system_instance_to_yaml(
+        system,
+        SystemInstance([EntityInstance(rep="MAST"), EntityInstance(rep="KLMN")]),
+        yaml_path,
+    )
+    entries = yaml.safe_load(yaml_path.read_text())["sequences"]
+    rows_a = Path(entries[0]["protein"]["msa"]).read_text().splitlines()
+    rows_b = Path(entries[1]["protein"]["msa"]).read_text().splitlines()
+
+    assert rows_a == [
+        "key,sequence",
+        "0,MAST",
+        "1,VAST",
+        "2,GAST",
+    ]
+    assert rows_b == [
+        "key,sequence",
+        "0,KLMN",
+        "2,RLMN",
+    ]
+
+
+# 3. Boltz-2 output -> SystemInstance (prediction_to_instance)
+
+
+def _write_prediction(record_dir: Path, rep: str, metrics: dict[str, float]) -> None:
+    """
+    Minimal stand-in for what BoltzWriter leaves behind for one record:
+    one CA-only mmCIF chain numbered from 1, plus its confidence JSON.
+    """
+    record_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(rep)
+    atoms = struc.AtomArray(n)
+    atoms.coord = np.arange(n * 3, dtype=np.float32).reshape(n, 3)
+    atoms.chain_id = np.array(["A"] * n)
+    atoms.res_id = np.arange(1, n + 1)
+    atoms.res_name = np.array(["ALA"] * n)
+    atoms.atom_name = np.array(["CA"] * n)
+    atoms.element = np.array(["C"] * n)
+
+    cif = CIFFile()
+    set_structure(cif, atoms)
+    cif.write(record_dir / "model_0.cif")
+
+    (record_dir / "confidence_model_0.json").write_text(json.dumps(metrics))
+
+
+@pytest.fixture
+def prediction(tmp_path):
+    """A one-entity system and a prediction directory holding its folded output."""
+    rep = "MAST"
+    system = System([Protein(rep=rep, id="query", first_index=1)])
+    predictions_dir = tmp_path / "predictions"
+    _write_prediction(
+        predictions_dir / "instance_0", rep,
+        {"confidence_score": 0.8, "complex_plddt": 0.9},
+    )
+    return system, predictions_dir
+
+
+def _convert(system, predictions_dir, instance):
+    return prediction_to_instance(
+        record_id="instance_0",
+        predictions_dir=predictions_dir,
+        system=system,
+        instance=instance,
+        chain_to_entity={"A": 0},
+    )
+
+
+def test_prediction_keeps_the_instance_id(prediction):
+    """The folded instance is the same design, so it carries the id it came in with."""
+    system, predictions_dir = prediction
+    instance = system.rep_to_instance()
+    instance.id = "design-7"
+
+    result = _convert(system, predictions_dir, instance)
+
+    assert result.id == "design-7"
+    assert result[0].models is not None
+
+
+def test_prediction_keeps_metadata_written_by_other_models(prediction):
+    """Keys other models wrote survive, and their score components are not dropped."""
+    system, predictions_dir = prediction
+    instance = system.rep_to_instance()
+    other_score = {
+        "index": 0, "name": "MolecularWeight", "weight": 1.0,
+        "score": 1.5, "ref_score": None,
+    }
+    instance.metadata = {
+        SCORE_COMPONENT_KEY: [other_score],
+        "sites": [{"entity": 0, "pos": 1, "length": 1, "type": "t_cell_epitope",
+                   "subtype": "allele", "score": None, "weight": None}],
+    }
+
+    result = _convert(system, predictions_dir, instance)
+
+    assert result.metadata["sites"] == instance.metadata["sites"]
+    scores = result.metadata[SCORE_COMPONENT_KEY]
+    assert other_score in scores
+    assert {entry["name"] for entry in scores} == {
+        "MolecularWeight", "confidence_score", "complex_plddt",
+    }
+    # the input instance is left as it was, metadata included
+    assert instance.metadata[SCORE_COMPONENT_KEY] == [other_score]
+
+
+def test_prediction_replaces_only_its_own_score_entries(prediction):
+    """Folding the same instance twice updates its own entries instead of duplicating them."""
+    system, predictions_dir = prediction
+    instance = system.rep_to_instance()
+
+    once = _convert(system, predictions_dir, instance)
+    twice = _convert(system, predictions_dir, once)
+
+    assert twice.metadata[SCORE_COMPONENT_KEY] == once.metadata[SCORE_COMPONENT_KEY]

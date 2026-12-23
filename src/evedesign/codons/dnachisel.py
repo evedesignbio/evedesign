@@ -7,13 +7,13 @@ TODO: if implementing any other codon optimizers in the future, extract useful s
 import multiprocessing as mp
 from typing import Sequence, Literal
 import pandas as pd
-from dnachisel import NoSolutionError
 from loguru import logger
 
 from evedesign.nucleotides import ProteinToDnaOptimizer, CodonUsageTable
 
 try:
     import dnachisel as dc  # noqa
+    from dnachisel import NoSolutionError  # noqa
     from dnachisel.builtin_specifications.codon_optimization.BaseCodonOptimizationClass import (
         BaseCodonOptimizationClass  # noqa
     )
@@ -49,7 +49,7 @@ class DNAChiselCodonOptimizer(ProteinToDnaOptimizer):
         max_repeat_length: int | None = 9,
         avoid_hairpins: bool = True,
         genetic_code: str = "Standard",
-        extra_constraints: Sequence[dc.Specification] | None = None,
+        extra_constraints: Sequence["dc.Specification"] | None = None,
         cpu: int = 1,
     ):
         """
@@ -250,30 +250,42 @@ class DNAChiselCodonOptimizer(ProteinToDnaOptimizer):
             seq_dna = list(seq_dna)
 
             # iterate through optimized sequence and update codons where needed; jointly iterate through
-            # extracted reference sequence codons with ref_idx
+            # extracted reference sequence codons with ref_idx and normalized DNA codon index with dna_aa_idx
             ref_idx = 0
-            for i, aa in enumerate(seq):
+            dna_aa_idx = 0
+            for aa in seq:
                 # only fix codons if we are in a match state (i.e., not an insert/lowercase symbol)
                 if aa == GAP or aa == aa.upper():
+                    if ref_idx >= len(ref_aa_codons):
+                        raise ValueError(
+                            "Number of aligned positions between reference and optimized sequence do not match: " +
+                            f"ref: {reference_seq}, seq: {seq}"
+                        )
                     cur_ref = ref_aa_codons[ref_idx]
 
                     # we can only use a reference codon if there is no deletion in reference (coded by None)
-                    if cur_ref is not None:
+                    if cur_ref is not None and aa != GAP:
                         _, ref_aa, ref_codon = cur_ref
 
                         # we can only keep the codon if the current position has the same aa as reference
                         if aa == ref_aa:
                             # replace codon with reference codon
-                            seq_dna[i * 3 : (i + 1) * 3] = ref_codon
+                            seq_dna[dna_aa_idx * 3 : (dna_aa_idx + 1) * 3] = ref_codon
 
                             # fix codon during optimization
                             fixed_codon_constraints.append(
                                 dc.AvoidChanges(
-                                    location=(seq_dna_start + i * 3, seq_dna_start + (i + 1) * 3)
+                                    location=(
+                                        seq_dna_start + dna_aa_idx * 3,
+                                        seq_dna_start + (dna_aa_idx + 1) * 3,
+                                    )
                                 )
                             )
 
                     ref_idx += 1
+
+                if aa != GAP:
+                    dna_aa_idx += 1
 
             # verify that number of match states agrees between reference and optimized sequence
             if ref_idx != len(ref_aa_codons):
@@ -467,7 +479,12 @@ class DNAChiselCodonOptimizer(ProteinToDnaOptimizer):
         # validate provided instances
         [
             system.valid_instance(
-                instance, validate_reps=True, fixed_length=False, allow_deletions=True, raise_invalid=True,
+                instance,
+                validate_reps=True,
+                require_reps=True,
+                fixed_length=False,
+                allow_deletions=True,
+                raise_invalid=True,
             ) for instance in instances
         ]
 
@@ -486,7 +503,12 @@ class DNAChiselCodonOptimizer(ProteinToDnaOptimizer):
         if reference is not None:
             # validate reference first
             system.valid_instance(
-                reference, validate_reps=True, fixed_length=False, allow_deletions=True, raise_invalid=True,
+                reference,
+                validate_reps=True,
+                require_reps=True,
+                fixed_length=False,
+                allow_deletions=True,
+                raise_invalid=True,
             )
 
             # create normalized and raw versions of instance sequence

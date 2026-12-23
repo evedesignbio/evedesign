@@ -77,11 +77,11 @@ def hamming_distance_no_gaps(matrix, exclude_value):
                     if matrix[i, k] != matrix[j, k]:
                         dist += 1
 
-            # avoid potential division by zero
+            # avoid potential division by zero (no overlapping non-gap positions -> max distance)
             if pairs == 0:
-                pairs = 1
-
-            dist_norm = dist / pairs
+                dist_norm = 1.0
+            else:
+                dist_norm = dist / pairs
             dist_matrix[i, j] = dist_norm
             dist_matrix[j, i] = dist_norm
 
@@ -148,11 +148,11 @@ def hamming_distance_no_gaps_ref_vs_comp(matrix_ref, matrix_comp, exclude_value)
                     if matrix_ref[i, k] != matrix_comp[j, k]:
                         dist += 1
 
-            # avoid potential division by zero
+            # avoid potential division by zero (no overlapping non-gap positions -> max distance)
             if pairs == 0:
-                pairs = 1
-
-            dist_norm = dist / pairs
+                dist_norm = 1.0
+            else:
+                dist_norm = dist / pairs
             dist_matrix[i, j] = dist_norm
 
     return dist_matrix
@@ -194,10 +194,15 @@ def distance_matrix_mmseqs_ref_vs_comp(
             "--seq-id-mode", "2",
             "-e", "inf",
             "--format-output", "query,target,pident"]
-        subprocess.run(
+        ret = subprocess.run(
             cmd,
             capture_output=True
         )
+        if ret.returncode != 0:
+            raise RuntimeError(
+                f"MMseqs2 easy-search failed (returncode={ret.returncode}): "
+                f"{ret.stderr.decode(errors='replace')}"
+            )
 
         # Compute distance matrix
         d_matrix = np.ones((len(ref_sequences), len(comp_sequences)), dtype=np.float32)
@@ -416,8 +421,13 @@ class SequenceSpaceProjection(Analyzer, ABC):
         (ii) SystemInstances
         """
         if self.include_system_sequences:
-            system_projections = projections[:-len(instances)]
-            instance_projections = projections[-len(instances):]
+            num_instances = len(instances)
+            if num_instances > 0:
+                system_projections = projections[:-num_instances]
+                instance_projections = projections[-num_instances:]
+            else:
+                system_projections = projections
+                instance_projections = projections[:0]
         else:
             system_projections = None
             instance_projections = projections
@@ -598,7 +608,7 @@ class SequenceSpaceProjectionAligned(SequenceSpaceProjection):
         ]
 
         # merge array together across entities
-        array_merged = np.concatenate(entity_arrays + entity_arrays, axis=1)
+        array_merged = np.concatenate(entity_arrays, axis=1)
 
         # compute distance matrix with numba
         dist_matrix = hamming_distance_no_gaps(array_merged, default_value)
@@ -921,8 +931,10 @@ class SequenceSpaceLandmarkMDS(SequenceSpaceProjection):
             low = 0
             high = num_system
         elif self.landmark_source == "instances":
-            low = num_system + 1
+            low = num_system
             high = num_total
+            if high <= low:
+                raise ValueError("No instances available for landmark selection")
         else:
             raise ValueError("Invalid selection")
 
@@ -938,12 +950,15 @@ class SequenceSpaceLandmarkMDS(SequenceSpaceProjection):
             # across entities; adjust target number of sequences by number of brackets
             # brackets = [0.2, 0.4, 0.6, 0.8, 1.0]
             brackets = [0, 1]
-            landmarks = filter_sequences_mmseqs(
-                entity_sequences[low:high],
-                target_num_sequences=int(num_landmarks_valid / (len(brackets) - 1)),
-                brackets=brackets,
-                mmseqs_path=self.mmseqs_path
-            )
+            landmarks = np.asarray(
+                filter_sequences_mmseqs(
+                    entity_sequences[low:high],
+                    target_num_sequences=int(num_landmarks_valid / (len(brackets) - 1)),
+                    brackets=brackets,
+                    mmseqs_path=self.mmseqs_path
+                ),
+                dtype=int,
+            ) + low
         else:
             raise ValueError("Invalid mode")
 
@@ -987,19 +1002,16 @@ class SequenceSpaceLandmarkMDS(SequenceSpaceProjection):
             ]
 
             # merge array together across entities
-            array_merged = np.concatenate(entity_arrays + entity_arrays, axis=1)
+            array_merged = np.concatenate(entity_arrays, axis=1)
 
             # compute distance matrix with numba
             dist_matrix = hamming_distance_no_gaps_ref_vs_comp(
                 array_merged[landmarks, :], array_merged, default_value
             )
         elif self.distance_matrix_mode == "mmseqs":
-            # for now only single entity supported
+            # for now only single entity supported; preserve exact landmarks order
             _, entity_sequences, _ = collected_sequences[0]
-            landmarks_set = set(landmarks)
-            landmark_sequences = [
-                seq for idx, seq in enumerate(entity_sequences) if idx in landmarks_set
-            ]
+            landmark_sequences = [entity_sequences[idx] for idx in landmarks]
 
             # sequences will be dealigned and converted to uppercase inside this function again if needed
             dist_matrix = distance_matrix_mmseqs_ref_vs_comp(

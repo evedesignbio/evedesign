@@ -21,7 +21,7 @@ from evedesign.models.boltz.convert_design import (
 )
 from evedesign.system import System, SystemInstance, BiopolymerEntity
 from evedesign.types import DeviceType, EntityPosList, StatusCallback
-from evedesign.utils import ensure_sequence
+from evedesign.utils import ensure_sequence, status_done, status_start
 
 # boltzgen is CLI-only, so availability is a PATH check, not an import
 IMPORT_AVAILABLE = shutil.which("boltzgen") is not None
@@ -233,6 +233,13 @@ class BoltzGenGenerator(BaseModel, Generator):
         Returns the command as a list of strings
         suitable for subprocess.run.
         """
+        effective_budget = max(self.budget, num_designs)
+        if effective_budget > self.budget:
+            logger.warning(
+                f"Requested num_designs={num_designs} exceeds budget={self.budget}; "
+                f"raising --budget to {effective_budget} to satisfy Generator contract."
+            )
+
         cmd = [
             self.binary, "run",
             str(yaml_path),
@@ -242,7 +249,7 @@ class BoltzGenGenerator(BaseModel, Generator):
             "--num_workers", str(self.num_workers),
             "--inverse_fold_num_sequences",
             str(self.inverse_fold_num_sequences),
-            "--budget", str(self.budget),
+            "--budget", str(effective_budget),
         ]
         cmd += [
             "--design_checkpoints"
@@ -299,12 +306,32 @@ class BoltzGenGenerator(BaseModel, Generator):
         """
         self.ready_or_raise()
 
+        if num_designs < 1:
+            raise ValueError("num_designs must be at least 1")
+
+        if temperature != 1.0:
+            logger.warning(
+                f"BoltzGen does not support temperature sampling (got temperature={temperature}); ignoring."
+            )
+
         if entities is not None:
             entities = ensure_sequence(entities)
             invalid = set(entities).difference(range(len(self._system)))
             if invalid:
                 raise ValueError(f"Invalid entities: {sorted(invalid)}")
+            selected_entities = set(entities)
+        else:
+            selected_entities = set(range(len(self._system)))
 
+        if fixed_pos is not None:
+            invalid_fixed_entities = set(fixed_pos) - selected_entities
+            if invalid_fixed_entities:
+                raise ValueError(
+                    f"Entities in fixed_pos must be included in entities to design: "
+                    f"{sorted(invalid_fixed_entities)}"
+                )
+
+        status_start(status_callback, "Running BoltzGen design")
         tmp_dir = Path(tempfile.mkdtemp(prefix="boltzgen_"))
         try:
             # 1. Write the YAML design spec
@@ -345,6 +372,13 @@ class BoltzGenGenerator(BaseModel, Generator):
                 system=self._system,
             )
 
+            if len(instances) < num_designs:
+                logger.warning(
+                    f"BoltzGen returned {len(instances)} design(s), fewer than the "
+                    f"requested num_designs={num_designs} (likely due to BoltzGen filtering)."
+                )
+
+            status_done(status_callback, f"Generated {len(instances)} BoltzGen designs")
             return instances
 
         finally:
